@@ -1,5 +1,5 @@
 'use strict';
-/* Prestanista — versão pública com login. Node >=18.
+/* Prestanista — versão pública com login e follow-up. Node >=18.
    Persistência: Postgres (Neon) quando DATABASE_URL está definida;
    arquivo JSON local apenas para desenvolvimento/testes sem DATABASE_URL. */
 const http = require('node:http');
@@ -18,9 +18,22 @@ const SESSION_DAYS = 30;
 const TZ = 'America/Boa_Vista';
 const FREQUENCIES = ['semanal', 'quinzenal', 'mensal'];
 const METHODS = ['Pix', 'Dinheiro', 'Cartão', 'Transferência'];
+const TRIAL_DAYS = 7;
+const PLANS = {
+  mensal: { id: 'mensal', label: 'Mensal', priceCents: 1990, days: 30 },
+  anual: { id: 'anual', label: 'Anual', priceCents: 14990, days: 365 },
+};
+const OWNER_WHATSAPP = '5592986001217';
 const DEFAULT_MESSAGE = 'Olá, {cliente}! Passando para lembrar da parcela {parcela} do {objeto}, no valor de {valor}, com vencimento em {vencimento}. Saldo restante: {saldo}. Chave Pix: {pix}. Obrigado!';
+const DEFAULT_FOLLOWUP_BEFORE = 'Olá, {cliente}! Tudo bem? Passando para lembrar, com antecedência, da parcela {parcela} do {objeto}, no valor de {valor}, com vencimento em {vencimento}. Saldo restante do carnê: {saldo}. Para facilitar, segue o Pix copia e cola e o QR Code. Qualquer dúvida, me chama. Obrigado! — {credor}';
+const DEFAULT_FOLLOWUP_DUE = 'Olá, {cliente}! Tudo bem? A parcela {parcela} do {objeto}, no valor de {valor}, {situacao} ({vencimento}). Saldo restante do carnê: {saldo}. Para facilitar, segue o Pix copia e cola e o QR Code. Se já pagou, me avisa para eu baixar aqui. Obrigado! — {credor}';
+const DEFAULT_FOLLOWUP_RETURN = 'Olá, {cliente}! Tudo bem? Aqui é {responsavel}, do {credor}. Faz um tempo que você não compra com a gente e passei para saber se está precisando de alguma coisa. Temos novidades e condições no crediário para clientes como você. Quer que eu te mostre?';
+const FOLLOWUP_TYPES = ['5dias', '1dia', 'hoje', 'atraso', 'retorno', 'geral'];
+const FOLLOWUP_KINDS = ['lembrete', 'cobranca', 'promocao', 'manual'];
+const DEFAULT_FOLLOWUP_PROMO = 'Olá, {cliente}! Tudo bem? Aqui é {responsavel}, do {credor}. Passando para te contar uma novidade: {oferta}{validade}. Se quiser, me chama aqui que te explico direitinho, sem compromisso.';
+const OLD_CLIENT_DAYS = 60;
 
-const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [] });
+const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [], followups: [] });
 function normalizeDb(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato de banco inválido');
   const loaded = emptyDb();
@@ -302,11 +315,356 @@ function enrichSale(sale, today = todayTZ()) {
   const next = installments.find((i) => i.remainingCents > 0) || null;
   return { ...sale, payments, paidCents, remainingCents, overdueCents, status, installments, nextInstallment: next };
 }
+// ---------- assinatura: 7 dias grátis, depois mensal/anual ----------
+// Preços: teste gratuito de 7 dias corridos a partir do cadastro; depois
+// R$ 19,90/mês (30 dias) ou R$ 149,90/ano (365 dias). Não há checkout
+// automático nesta versão: o cliente chama Deulen no WhatsApp, paga por fora
+// e Deulen ativa pelo endpoint admin protegido por ADMIN_ACTIVATION_SECRET
+// (variável de ambiente da Netlify, nunca no código/repositório).
+// Ao expirar sem plano, a conta entra em modo leitura: login, consulta e
+// exportação CSV continuam; criações/edições/pagamentos são bloqueados.
+// Nenhum dado é apagado ao expirar.
+const DAY_MS = 86400e3;
+function newSubscription(now = Date.now()) {
+  return {
+    trialStartedAt: now,
+    trialEndsAt: now + TRIAL_DAYS * DAY_MS,
+    plan: null,
+    planStartedAt: null,
+    planEndsAt: null,
+    history: [],
+  };
+}
+function ensureSubscription(user, now = Date.now()) {
+  const sub = user.subscription;
+  const valid = sub && Number.isFinite(sub.trialStartedAt) && Number.isFinite(sub.trialEndsAt);
+  if (!valid) {
+    // Conta antiga (criada antes dos planos): ganha os 7 dias a partir da
+    // primeira entrada após a atualização, para ninguém ser bloqueado de
+    // surpresa. A migração fica registrada e só acontece uma vez.
+    user.subscription = { ...newSubscription(now), migratedAt: now };
+    return true;
+  }
+  if (!Array.isArray(sub.history)) sub.history = [];
+  return false;
+}
+function subscriptionStatus(user, now = Date.now()) {
+  ensureSubscription(user, now);
+  const sub = user.subscription;
+  const planEndsAt = Number.isFinite(sub.planEndsAt) ? sub.planEndsAt : null;
+  const currentEndsAt = Math.max(sub.trialEndsAt, planEndsAt || 0);
+  const status = planEndsAt && planEndsAt > now ? 'active'
+    : sub.trialEndsAt > now ? 'trial' : 'expired';
+  return {
+    status,
+    plan: sub.plan || null,
+    trialStartedAt: new Date(sub.trialStartedAt).toISOString(),
+    trialEndsAt: new Date(sub.trialEndsAt).toISOString(),
+    planStartedAt: sub.planStartedAt ? new Date(sub.planStartedAt).toISOString() : null,
+    planEndsAt: planEndsAt ? new Date(planEndsAt).toISOString() : null,
+    currentEndsAt: new Date(currentEndsAt).toISOString(),
+    daysRemaining: Math.max(0, Math.ceil((currentEndsAt - now) / DAY_MS)),
+    trialDays: TRIAL_DAYS,
+    plans: Object.values(PLANS).map((pl) => ({ ...pl })),
+    ownerWhatsapp: OWNER_WHATSAPP,
+    history: sub.history.map((h) => ({ ...h })),
+  };
+}
+function activateSubscription(user, planId, now = Date.now()) {
+  const plan = PLANS[planId];
+  if (!plan) return null;
+  ensureSubscription(user, now);
+  const sub = user.subscription;
+  // Estende a partir do maior entre agora e o vencimento atual (teste ou
+  // plano): ativar/renovar antes de vencer não faz perder dias já pagos
+  // nem os dias gratuitos restantes.
+  const base = Math.max(now, sub.trialEndsAt || 0, sub.planEndsAt || 0);
+  const previousEndsAt = Math.max(sub.trialEndsAt || 0, sub.planEndsAt || 0) || null;
+  const newEndsAt = base + plan.days * DAY_MS;
+  if (!sub.planStartedAt || !(sub.planEndsAt > now)) sub.planStartedAt = base;
+  sub.plan = plan.id;
+  sub.planEndsAt = newEndsAt;
+  sub.history.push({
+    plan: plan.id,
+    priceCents: plan.priceCents,
+    activatedAt: new Date(now).toISOString(),
+    previousEndsAt: previousEndsAt ? new Date(previousEndsAt).toISOString() : null,
+    newEndsAt: new Date(newEndsAt).toISOString(),
+    source: 'admin',
+  });
+  return subscriptionStatus(user, now);
+}
 function publicUser(u) {
-  return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: u.settings, createdAt: u.createdAt };
+  return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: ensureSettings(u), createdAt: u.createdAt, subscription: subscriptionStatus(u) };
 }
 function defaultSettings(businessName, ownerName) {
-  return { businessName, ownerName, whatsapp: '', pixKey: '', messageTemplate: DEFAULT_MESSAGE };
+  return {
+    businessName, ownerName, whatsapp: '', pixKey: '', pixCity: 'Manaus',
+    messageTemplate: DEFAULT_MESSAGE,
+    followupLeadDays: 5,
+    followupBeforeTemplate: DEFAULT_FOLLOWUP_BEFORE,
+    followupDueTemplate: DEFAULT_FOLLOWUP_DUE,
+    followupReturnTemplate: DEFAULT_FOLLOWUP_RETURN,
+    followupReminderTemplate: DEFAULT_FOLLOWUP_BEFORE,
+    followupChargeTemplate: DEFAULT_FOLLOWUP_DUE,
+    followupPromoTemplate: DEFAULT_FOLLOWUP_PROMO,
+  };
+}
+function ensureSettings(user) {
+  const defaults = defaultSettings(user.businessName, user.ownerName);
+  user.settings = { ...defaults, ...(user.settings || {}) };
+  if (![5, 1].includes(Number(user.settings.followupLeadDays))) user.settings.followupLeadDays = 5;
+  else user.settings.followupLeadDays = Number(user.settings.followupLeadDays);
+  if (!str(user.settings.pixCity, 60)) user.settings.pixCity = 'Manaus';
+  return user.settings;
+}
+
+
+// ---------- follow-up: lembretes + Pix copia e cola + QR Code ----------
+// Filas por data de vencimento da próxima parcela com saldo (fuso
+// America/Boa_Vista): 5 dias antes, 1 dia antes (amanhã), hoje e atrasados.
+// Clientes antigos: sem saldo devedor e sem compra/pagamento há 60+ dias
+// (ou cadastrados há 30+ dias sem nunca comprar) — mensagem de retorno,
+// nunca cobrança de dívida inexistente. O botão Follow-up gera, em um
+// toque, mensagem + Pix copia e cola (EMV/BR Code) + QR Code gerado
+// localmente; nada é enviado automaticamente e a confirmação do Pix
+// continua manual, ao registrar o pagamento.
+function daysBetween(fromDate, toDate) {
+  return Math.round((Date.parse(toDate + 'T12:00:00Z') - Date.parse(fromDate + 'T12:00:00Z')) / 86400e3);
+}
+function followupTypeForDue(dueDate, today) {
+  const diff = daysBetween(today, dueDate);
+  if (diff === 5) return '5dias';
+  if (diff === 1) return '1dia';
+  if (diff === 0) return 'hoje';
+  if (diff < 0) return 'atraso';
+  return null;
+}
+const brlText = (cents) => 'R$ ' + (cents / 100).toFixed(2).replace('.', ',');
+const fmtDateBR = (d) => d ? d.split('-').reverse().join('/') : '—';
+function fillTemplate(template, vars) {
+  let out = String(template || '');
+  for (const [k, v] of Object.entries(vars)) out = out.replaceAll('{' + k + '}', String(v == null ? '' : v));
+  return out;
+}
+// --- Pix BR Code (EMV) ---
+function emvField(id, value) {
+  const v = String(value);
+  return id + String(v.length).padStart(2, '0') + v;
+}
+function crc16Ccitt(payload) {
+  let crc = 0xFFFF;
+  for (let i = 0; i < payload.length; i++) {
+    crc ^= payload.charCodeAt(i) << 8;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+      crc &= 0xFFFF;
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function normalizePixText(v, max) {
+  return String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase().slice(0, max);
+}
+function buildPixPayload({ key, name, city, amountCents, txid, description }) {
+  const pixKey = str(key, 77).replace(/\s+/g, '');
+  const receiver = normalizePixText(name, 25);
+  const receiverCity = normalizePixText(city, 15);
+  if (!pixKey || !receiver || !receiverCity) return null;
+  if (!Number.isInteger(amountCents) || amountCents <= 0) return null;
+  const cleanTxid = String(txid || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 25) || 'PRESTANISTA';
+  const merchantAccount = emvField('00', 'br.gov.bcb.pix') + emvField('01', pixKey)
+    + (description ? emvField('02', normalizePixText(description, 40)) : '');
+  const payload = emvField('00', '01')
+    + emvField('26', merchantAccount)
+    + emvField('52', '0000')
+    + emvField('53', '986')
+    + emvField('54', (amountCents / 100).toFixed(2))
+    + emvField('58', 'BR')
+    + emvField('59', receiver)
+    + emvField('60', receiverCity)
+    + emvField('62', emvField('05', cleanTxid))
+    + '6304';
+  return payload + crc16Ccitt(payload);
+}
+function pixQrSvg(payload) {
+  // QR gerado localmente (biblioteca qrcode-generator, sem rede): a chave
+  // Pix e o valor nunca saem para serviço externo de QR Code.
+  const qrcode = require('qrcode-generator');
+  const qr = qrcode(0, 'M');
+  qr.addData(payload, 'Byte');
+  qr.make();
+  return qr.createSvgTag({ cellSize: 6, margin: 12, scalable: true });
+}
+function followupRecordKey(f) {
+  return [f.type, f.saleId || '', f.installmentN || '', f.clientId || ''].join('|');
+}
+function lastFollowupFor(userId, type, saleId, installmentN, clientId) {
+  return db.followups
+    .filter((f) => f.userId === userId && f.type === type
+      && (saleId ? (f.saleId === saleId && f.installmentN === installmentN) : f.clientId === clientId))
+    .sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+}
+function followupItem(user, client, sale, type, today) {
+  const inst = sale ? sale.nextInstallment : null;
+  const amountCents = !sale ? 0 : (type === 'atraso' ? sale.overdueCents : (inst ? inst.remainingCents : 0));
+  const last = lastFollowupFor(user.id, type, sale && sale.id, inst && inst.n, client.id);
+  return {
+    type,
+    clientId: client.id,
+    clientName: client.name,
+    clientWhatsapp: client.whatsapp || '',
+    neighborhood: client.neighborhood || '',
+    saleId: sale ? sale.id : null,
+    item: sale ? sale.item : null,
+    installmentN: inst ? inst.n : null,
+    installmentsCount: sale ? sale.installments.length : null,
+    dueDate: inst ? inst.dueDate : null,
+    daysUntilDue: inst ? daysBetween(today, inst.dueDate) : null,
+    amountCents,
+    remainingCents: sale ? sale.remainingCents : 0,
+    overdueCents: sale ? sale.overdueCents : 0,
+    lastFollowupAt: last ? new Date(last.createdAt).toISOString() : null,
+    lastFollowupId: last ? last.id : null,
+    remindedToday: Boolean(last && last.date === today),
+  };
+}
+function oldClients(user, today) {
+  const sales = db.sales.filter((s) => s.userId === user.id).map((s) => enrichSale(s, today));
+  const out = [];
+  for (const client of db.clients.filter((c) => c.userId === user.id)) {
+    const clientSales = sales.filter((s) => s.clientId === client.id);
+    const debt = clientSales.reduce((a, s) => a + s.remainingCents, 0);
+    if (debt > 0) continue; // devendo não é "antigo": entra nas cobranças
+    const lastSale = clientSales.slice().sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+    const lastPaymentDate = db.payments
+      .filter((p) => p.userId === user.id && !p.voided && clientSales.some((s) => s.id === p.saleId))
+      .map((p) => p.date).sort().pop() || null;
+    const lastActivity = lastPaymentDate || (lastSale ? todayTZ(new Date(lastSale.createdAt)) : todayTZ(new Date(client.createdAt)));
+    const idleDays = daysBetween(lastActivity, today);
+    const threshold = lastSale ? OLD_CLIENT_DAYS : 30;
+    if (idleDays >= threshold) {
+      out.push({ ...followupItem(user, client, null, 'retorno', today), item: lastSale ? lastSale.item : null, lastActivityDate: lastActivity, idleDays });
+    }
+  }
+  return out.sort((a, b) => b.idleDays - a.idleDays);
+}
+function followupQueues(user, today = todayTZ()) {
+  const queues = { '5dias': [], '1dia': [], hoje: [], atraso: [], retorno: [] };
+  const clientsById = new Map(db.clients.filter((c) => c.userId === user.id).map((c) => [c.id, c]));
+  for (const raw of db.sales.filter((s) => s.userId === user.id)) {
+    const sale = enrichSale(raw, today);
+    if (sale.remainingCents <= 0 || !sale.nextInstallment) continue;
+    const type = followupTypeForDue(sale.nextInstallment.dueDate, today);
+    if (!type) continue;
+    const client = clientsById.get(sale.clientId);
+    if (client) queues[type].push(followupItem(user, client, sale, type, today));
+  }
+  for (const key of ['5dias', '1dia', 'hoje', 'atraso']) {
+    queues[key].sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)) || a.clientName.localeCompare(b.clientName));
+  }
+  queues.retorno = oldClients(user, today);
+  return queues;
+}
+function buildFollowupPackage(user, { type, saleId, clientId, messageKind, manualText, offer, validUntil, includePix, customAmountCents }, today = todayTZ()) {
+  ensureSettings(user);
+  const settings = user.settings;
+  let client = null, sale = null, inst = null, amountCents = 0;
+  if (type === 'retorno') {
+    client = db.clients.find((c) => c.id === clientId && c.userId === user.id);
+    if (!client) return { error: 'Cliente não encontrado.', status: 404 };
+    if (saleId) {
+      const raw = db.sales.find((s) => s.id === saleId && s.userId === user.id && s.clientId === client.id);
+      if (raw) { sale = enrichSale(raw, today); inst = sale.nextInstallment; amountCents = inst ? inst.remainingCents : 0; }
+    }
+  } else {
+    const raw = db.sales.find((s) => s.id === saleId && s.userId === user.id);
+    if (!raw) return { error: 'Carnê não encontrado.', status: 404 };
+    sale = enrichSale(raw, today);
+    client = db.clients.find((c) => c.id === sale.clientId && c.userId === user.id);
+    if (!client) return { error: 'Cliente do carnê não encontrado.', status: 404 };
+    inst = sale.nextInstallment;
+    if (!inst || sale.remainingCents <= 0) return { error: 'Este carnê já está quitado. Nada a cobrar.', status: 409 };
+    amountCents = type === 'atraso' ? sale.overdueCents : inst.remainingCents;
+    if (amountCents <= 0) return { error: 'Nada a cobrar nesta parcela.', status: 409 };
+  }
+  const kind = FOLLOWUP_KINDS.includes(messageKind) ? messageKind
+    : type === 'retorno' ? 'promocao'
+    : (type === '5dias' || type === '1dia') ? 'lembrete' : 'cobranca';
+  const customCents = Number.isInteger(customAmountCents) ? customAmountCents : 0;
+  const pixAmountCents = (kind === 'lembrete' || kind === 'cobranca')
+    ? amountCents
+    : (includePix === true ? (customCents > 0 ? customCents : amountCents) : 0);
+  const offerText = str(offer, 300) || 'temos novidades e condições especiais no crediário para você';
+  const validDate = parseDate(validUntil);
+  const vars = {
+    cliente: client.name,
+    objeto: sale ? sale.item : '',
+    parcela: inst ? `${inst.n} de ${sale.installments.length}` : '',
+    valor: brlText(amountCents),
+    vencimento: inst ? fmtDateBR(inst.dueDate) : '',
+    saldo: sale ? brlText(sale.remainingCents) : '',
+    pix: settings.pixKey || '(informe sua chave Pix nos Ajustes)',
+    credor: settings.businessName,
+    responsavel: settings.ownerName,
+    dias: inst ? Math.abs(daysBetween(today, inst.dueDate)) : '',
+    situacao: type === 'atraso' ? 'venceu' : 'vence hoje',
+    oferta: offerText,
+    validade: validDate ? ` (válido até ${fmtDateBR(validDate)})` : '',
+    valorPix: pixAmountCents > 0 ? brlText(pixAmountCents) : '',
+  };
+  let template;
+  if (kind === 'manual') {
+    template = str(manualText, 1500);
+    if (!template) return { error: 'Digite o texto manual da mensagem.', status: 400 };
+  } else if (kind === 'lembrete') template = settings.followupReminderTemplate || settings.followupBeforeTemplate;
+  else if (kind === 'cobranca') template = settings.followupChargeTemplate || settings.followupDueTemplate;
+  else template = settings.followupPromoTemplate || settings.followupReturnTemplate;
+  let message = fillTemplate(template, vars);
+  let pixPayload = null, qrSvg = null;
+  const wantsPix = pixAmountCents > 0;
+  const missingPix = wantsPix && (!str(settings.pixKey, 160) || !normalizePixText(settings.ownerName, 25) || !normalizePixText(settings.pixCity, 15));
+  if (wantsPix && !missingPix) {
+    const txid = 'PR' + sha256((sale ? sale.id : client.id) + ':' + (inst ? inst.n : kind) + ':' + pixAmountCents).slice(0, 20).toUpperCase();
+    pixPayload = buildPixPayload({
+      key: settings.pixKey,
+      name: settings.ownerName,
+      city: settings.pixCity,
+      amountCents: pixAmountCents,
+      txid,
+      description: sale && inst ? `Parcela ${inst.n} ${sale.item}` : 'Pagamento Prestanista',
+    });
+    if (pixPayload) {
+      qrSvg = pixQrSvg(pixPayload);
+      message += `\n\nPix copia e cola (${brlText(pixAmountCents)}):\n${pixPayload}`;
+    }
+  }
+  const last = lastFollowupFor(user.id, type, sale && sale.id, inst && inst.n, client.id);
+  return {
+    type,
+    clientId: client.id,
+    clientName: client.name,
+    clientWhatsapp: client.whatsapp || '',
+    saleId: sale ? sale.id : null,
+    item: sale ? sale.item : null,
+    installmentN: inst ? inst.n : null,
+    dueDate: inst ? inst.dueDate : null,
+    amountCents,
+    remainingCents: sale ? sale.remainingCents : 0,
+    message,
+    pixPayload,
+    qrSvg,
+    messageKind: kind,
+    offer: kind === 'promocao' ? offerText : '',
+    validUntil: validDate || null,
+    pixAmountCents,
+    missingPix: Boolean(missingPix || (wantsPix && !pixPayload)),
+    pixKey: settings.pixKey || '',
+    remindedToday: Boolean(last && last.date === today),
+    lastFollowupId: last ? last.id : null,
+    lastFollowupAt: last ? new Date(last.createdAt).toISOString() : null,
+  };
 }
 
 // rate limit simples (auth)
@@ -415,7 +773,8 @@ async function api(req, res, url) {
     if (password.length < 8) return fail(res, 400, 'A senha precisa ter pelo menos 8 caracteres.');
     if (db.users.some((u) => u.email === email)) return fail(res, 409, 'Já existe uma conta com esse e-mail. Faça login.');
     const salt = crypto.randomBytes(16).toString('hex');
-    const user = { id: id(), businessName, ownerName, email, salt, passHash: hashPassword(password, salt), createdAt: Date.now(), settings: defaultSettings(businessName, ownerName) };
+    const now = Date.now();
+    const user = { id: id(), businessName, ownerName, email, salt, passHash: hashPassword(password, salt), createdAt: now, settings: defaultSettings(businessName, ownerName), subscription: newSubscription(now) };
     db.users.push(user);
     const cookie = startSession(res, user);
     await saveDb();
@@ -426,6 +785,7 @@ async function api(req, res, url) {
     const email = str(body.email, 160).toLowerCase(), password = String(body.password || '');
     const user = db.users.find((u) => u.email === email);
     if (!user || !safeEqual(user.passHash, hashPassword(password, user.salt))) return fail(res, 401, 'E-mail ou senha incorretos.');
+    ensureSubscription(user);
     const cookie = startSession(res, user);
     await saveDb();
     return sendJson(res, 200, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
@@ -437,12 +797,44 @@ async function api(req, res, url) {
     return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'prestanista_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0' });
   }
 
+  if (p === '/api/admin/activate' && method === 'POST') {
+    // Ativação manual após pagamento confirmado por fora (WhatsApp/Pix).
+    // Protegida pelo segredo ADMIN_ACTIVATION_SECRET, definido só nas
+    // variáveis de ambiente da Netlify. Sem segredo configurado, ninguém ativa.
+    if (rateLimited('admin:' + clientIp(req), 30, 900e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
+    const secret = String(process.env.ADMIN_ACTIVATION_SECRET || '');
+    if (!secret) return fail(res, 503, 'Ativação não configurada: defina ADMIN_ACTIVATION_SECRET nas variáveis de ambiente.');
+    const provided = String(req.headers['x-admin-secret'] || '').trim()
+      || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!provided || !safeEqual(provided, secret)) return fail(res, 401, 'Segredo de ativação inválido.');
+    const email = str(body.email, 160).toLowerCase();
+    const plan = str(body.plan, 20).toLowerCase();
+    if (!PLANS[plan]) return fail(res, 400, 'Plano inválido. Use mensal ou anual.');
+    const target = db.users.find((u) => u.email === email);
+    if (!target) return fail(res, 404, 'Conta não encontrada para esse e-mail.');
+    const subscription = activateSubscription(target, plan);
+    await saveDb();
+    return sendJson(res, 200, { ok: true, email: target.email, subscription });
+  }
+
   const user = sessionUser(req);
   if (!user) return fail(res, 401, 'Faça login para continuar.');
+  if (ensureSubscription(user)) await saveDb();
+  const subscription = subscriptionStatus(user);
+  const followupGenerate = p === '/api/followups/generate' && method === 'POST';
+  if (subscription.status === 'expired' && method !== 'GET' && !followupGenerate) {
+    return sendJson(res, 402, {
+      ok: false,
+      code: 'SUBSCRIPTION_EXPIRED',
+      error: 'Seu teste gratuito de 7 dias terminou. Seus dados estão salvos e você pode consultar e exportar; para voltar a cadastrar e registrar pagamentos, ative o plano mensal (R$ 19,90) ou anual (R$ 149,90) chamando no WhatsApp.',
+      subscription,
+    });
+  }
   const mine = (arr) => arr.filter((x) => x.userId === user.id);
   const today = todayTZ();
+  if (p === '/api/subscription' && method === 'GET') return sendJson(res, 200, { ok: true, subscription });
 
-  if (p === '/api/me' && method === 'GET') return sendJson(res, 200, { ok: true, user: publicUser(user), today });
+  if (p === '/api/me' && method === 'GET') return sendJson(res, 200, { ok: true, user: publicUser(user), subscription, today });
   if (p === '/api/state' && method === 'GET') {
     const clients = mine(db.clients).map((c) => {
       const sales = mine(db.sales).filter((s) => s.clientId === c.id).map((s) => enrichSale(s, today));
@@ -450,14 +842,24 @@ async function api(req, res, url) {
     });
     const sales = mine(db.sales).map((s) => enrichSale(s, today));
     const payments = mine(db.payments).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
-    return sendJson(res, 200, { ok: true, user: publicUser(user), today, clients, sales, payments });
+    const followups = mine(db.followups).sort((a, b) => b.createdAt - a.createdAt).slice(0, 200);
+    return sendJson(res, 200, { ok: true, user: publicUser(user), subscription, today, clients, sales, payments, followups });
   }
   if (p === '/api/settings' && method === 'PUT') {
+    ensureSettings(user);
     user.settings = {
       businessName: str(body.businessName, 120) || user.settings.businessName,
       ownerName: str(body.ownerName, 120) || user.settings.ownerName,
       whatsapp: str(body.whatsapp, 30), pixKey: str(body.pixKey, 160),
+      pixCity: str(body.pixCity, 60) || user.settings.pixCity || 'Manaus',
       messageTemplate: str(body.messageTemplate, 600) || DEFAULT_MESSAGE,
+      followupLeadDays: [5, 1].includes(Number(body.followupLeadDays)) ? Number(body.followupLeadDays) : user.settings.followupLeadDays,
+      followupBeforeTemplate: str(body.followupBeforeTemplate, 800) || DEFAULT_FOLLOWUP_BEFORE,
+      followupDueTemplate: str(body.followupDueTemplate, 800) || DEFAULT_FOLLOWUP_DUE,
+      followupReturnTemplate: str(body.followupReturnTemplate, 800) || DEFAULT_FOLLOWUP_RETURN,
+      followupReminderTemplate: str(body.followupReminderTemplate, 800) || str(body.followupBeforeTemplate, 800) || DEFAULT_FOLLOWUP_BEFORE,
+      followupChargeTemplate: str(body.followupChargeTemplate, 800) || str(body.followupDueTemplate, 800) || DEFAULT_FOLLOWUP_DUE,
+      followupPromoTemplate: str(body.followupPromoTemplate, 800) || DEFAULT_FOLLOWUP_PROMO,
     };
     user.businessName = user.settings.businessName; user.ownerName = user.settings.ownerName;
     await saveDb();
@@ -562,6 +964,64 @@ async function api(req, res, url) {
     db.sales = db.sales.filter((s) => !(s.userId === user.id && s.example));
     db.clients = db.clients.filter((c) => !(c.userId === user.id && c.example));
     await saveDb(); return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/followups' && method === 'GET') {
+    ensureSettings(user);
+    return sendJson(res, 200, {
+      ok: true, today, leadDays: user.settings.followupLeadDays,
+      queues: followupQueues(user, today),
+      followups: mine(db.followups).sort((a, b) => b.createdAt - a.createdAt).slice(0, 200),
+    });
+  }
+  if (p === '/api/followups/generate' && method === 'POST') {
+    // Gerar/copiar é leitura: continua liberado no modo leitura (expirado).
+    // Registrar que lembrou é mutação e segue bloqueado no expirado.
+    const type = str(body.type, 20);
+    if (!FOLLOWUP_TYPES.includes(type)) return fail(res, 400, 'Tipo de follow-up inválido.');
+    const pkg = buildFollowupPackage(user, {
+      type, saleId: str(body.saleId, 80), clientId: str(body.clientId, 80),
+      messageKind: str(body.messageKind, 20), manualText: body.manualText,
+      offer: body.offer, validUntil: body.validUntil,
+      includePix: body.includePix === true,
+      customAmountCents: body.customAmountCents != null || body.customAmount ? centsInput(body.customAmountCents != null ? body.customAmountCents : body.customAmount) : 0,
+    }, today);
+    if (pkg.error) return fail(res, pkg.status || 400, pkg.error);
+    return sendJson(res, 200, { ok: true, followup: pkg });
+  }
+  if (p === '/api/followups' && method === 'POST') {
+    const type = str(body.type, 20);
+    if (!FOLLOWUP_TYPES.includes(type)) return fail(res, 400, 'Tipo de follow-up inválido.');
+    const pkg = buildFollowupPackage(user, {
+      type, saleId: str(body.saleId, 80), clientId: str(body.clientId, 80),
+      messageKind: str(body.messageKind, 20), manualText: body.manualText,
+      offer: body.offer, validUntil: body.validUntil,
+      includePix: body.includePix === true,
+      customAmountCents: body.customAmountCents != null || body.customAmount ? centsInput(body.customAmountCents != null ? body.customAmountCents : body.customAmount) : 0,
+    }, today);
+    if (pkg.error) return fail(res, pkg.status || 400, pkg.error);
+    const channel = ['whatsapp', 'copiar', 'presencial', 'outro'].includes(str(body.channel, 20)) ? str(body.channel, 20) : 'whatsapp';
+    const existing = db.followups.find((f) => f.userId === user.id && f.date === today
+      && followupRecordKey(f) === followupRecordKey({ type, saleId: pkg.saleId, installmentN: pkg.installmentN, clientId: pkg.clientId }));
+    if (existing && body.force !== true) {
+      return sendJson(res, 409, { ok: false, code: 'FOLLOWUP_ALREADY_TODAY', error: 'Este follow-up já foi registrado hoje. Desfaça o registro ou confirme para registrar de novo.', followup: existing });
+    }
+    const record = {
+      id: id(), userId: user.id, type, messageKind: pkg.messageKind, clientId: pkg.clientId, saleId: pkg.saleId,
+      installmentN: pkg.installmentN, amountCents: pkg.amountCents, dueDate: pkg.dueDate,
+      channel, date: today, createdAt: Date.now(),
+    };
+    db.followups.push(record);
+    await saveDb();
+    return sendJson(res, 201, { ok: true, followup: record });
+  }
+  const followupMatch = p.match(/^\/api\/followups\/([^/]+)$/);
+  if (followupMatch && method === 'DELETE') {
+    const record = db.followups.find((f) => f.id === followupMatch[1] && f.userId === user.id);
+    if (!record) return fail(res, 404, 'Registro de follow-up não encontrado.');
+    db.followups = db.followups.filter((f) => f.id !== record.id);
+    await saveDb();
+    return sendJson(res, 200, { ok: true });
   }
 
   if (p === '/api/reports' && method === 'GET') {
@@ -799,4 +1259,6 @@ module.exports = {
   server, todayTZ, dueDate, buildInstallments, moneyToCents,
   emptyDb, normalizeDb, normalizeDatabaseUrl, createPostgresStorage, createFileStorage, initStorage,
   createPostgresPool, handleApiRequest,
+  TRIAL_DAYS, PLANS, newSubscription, ensureSubscription, subscriptionStatus, activateSubscription,
+  FOLLOWUP_TYPES, FOLLOWUP_KINDS, followupTypeForDue, buildPixPayload, crc16Ccitt, pixQrSvg, normalizePixText,
 };

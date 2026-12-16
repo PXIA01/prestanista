@@ -3,7 +3,11 @@ const app = document.getElementById('app');
 let state = null; // {user,today,clients,sales,payments}
 let view = 'inicio';
 let selectedSaleId = null;
-let clientSearch = '', saleFilter = 'todos', chargeTab = 'hoje';
+let clientSearch = '', saleFilter = 'todos', chargeTab = null;
+let followupData = null; // {leadDays, queues, followups}
+let followupSel = null; // {type, saleId, clientId, clientName}
+let followupPkg = null;
+let followupForm = { kind: '', manualText: '', offer: '', validUntil: '', includePix: false, customAmount: '' };
 let authMode = 'login';
 
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -26,9 +30,28 @@ async function api(path, options = {}) {
   if (!res.ok) throw new Error(data.error || 'Algo deu errado. Tente novamente.');
   return data;
 }
-async function loadState() { state = await api('/api/state'); }
+async function loadState() {
+  state = await api('/api/state');
+  try { followupData = await api('/api/followups'); } catch { followupData = null; }
+  if (!chargeTab) chargeTab = state.user.settings.followupLeadDays === 1 ? '1dia' : '5dias';
+}
 const clientOf = (sale) => state.clients.find((c) => c.id === sale.clientId) || { name: 'Cliente removido', whatsapp: '' };
 const saleOf = (id) => state.sales.find((s) => s.id === id);
+const subscription = () => (state && (state.subscription || state.user.subscription)) || null;
+const canWrite = () => { const sub = subscription(); return !sub || sub.status !== 'expired'; };
+const fmtDateTime = (iso) => iso ? new Date(iso).toLocaleDateString('pt-BR', { timeZone: 'America/Boa_Vista' }) : '—';
+const OWNER_WHATSAPP = '5592986001217';
+function planWaLink(planLabel, priceLabel) {
+  const email = state && state.user ? state.user.email : '';
+  const text = `Olá, Deulen! Quero ativar o Prestanista no plano ${planLabel} (${priceLabel}). Meu e-mail de cadastro é ${email}. Como faço o pagamento?`;
+  return 'https://wa.me/' + OWNER_WHATSAPP + '?text=' + encodeURIComponent(text);
+}
+function subscriptionBanner() {
+  const sub = subscription(); if (!sub) return '';
+  if (sub.status === 'trial') return `<section class="card" style="border-color:#86c79a;background:#f0fdf4"><strong>🎁 Teste gratuito:</strong> restam <strong>${sub.daysRemaining} dia(s)</strong> — uso completo até ${fmtDateTime(sub.trialEndsAt)}. Depois, R$ 19,90/mês ou R$ 149,90/ano. <button class="btn secondary smallbtn" type="button" data-go="planos">Ver planos</button></section>`;
+  if (sub.status === 'active') return `<section class="card" style="border-color:#86c79a;background:#f0fdf4"><strong>✅ Plano ${esc(sub.plan || '')} ativo</strong> até ${fmtDateTime(sub.currentEndsAt)} (${sub.daysRemaining} dia(s) restantes). <button class="btn secondary smallbtn" type="button" data-go="planos">Ver planos</button></section>`;
+  return `<section class="card" style="border-color:#fca5a5;background:#fef2f2"><strong>⏰ Teste gratuito encerrado.</strong> Seus clientes e carnês estão salvos: você pode consultar e exportar, mas cadastrar e registrar pagamentos só com plano ativo. <button class="btn smallbtn" type="button" data-go="planos">Ativar plano</button></section>`;
+}
 
 function chargeMessage(sale) {
   const c = clientOf(sale); const inst = sale.nextInstallment;
@@ -49,11 +72,89 @@ async function copyText(text, msg) {
   catch { prompt('Copie o texto abaixo:', text); }
 }
 
+const FOLLOWUP_KIND_LABELS = { lembrete: '🔔 Lembrete', cobranca: '💰 Cobrança', promocao: '🎁 Promoção', manual: '✍️ Manual' };
+function followupTypeForSale(sale) {
+  if (!sale.nextInstallment) return 'retorno';
+  const diff = Math.round((Date.parse(sale.nextInstallment.dueDate + 'T12:00:00Z') - Date.parse(state.today + 'T12:00:00Z')) / 86400e3);
+  if (diff === 5) return '5dias';
+  if (diff === 1) return '1dia';
+  if (diff === 0) return 'hoje';
+  if (diff < 0) return 'atraso';
+  return 'geral';
+}
+function defaultKindFor(type) {
+  return type === 'retorno' ? 'promocao' : (type === '5dias' || type === '1dia' || type === 'geral') ? 'lembrete' : 'cobranca';
+}
+async function generateFollowup() {
+  const body = {
+    type: followupSel.type, saleId: followupSel.saleId, clientId: followupSel.clientId,
+    messageKind: followupForm.kind, manualText: followupForm.manualText,
+    offer: followupForm.offer, validUntil: followupForm.validUntil,
+    includePix: followupForm.includePix, customAmount: followupForm.customAmount,
+  };
+  const data = await api('/api/followups/generate', { method: 'POST', body: JSON.stringify(body) });
+  followupPkg = data.followup;
+  return followupPkg;
+}
+async function openFollowup(sel) {
+  followupSel = sel;
+  followupForm = { kind: defaultKindFor(sel.type), manualText: '', offer: '', validUntil: '', includePix: false, customAmount: '' };
+  try { await generateFollowup(); render(); document.getElementById('followup-panel')?.scrollIntoView({ behavior: 'smooth' }); }
+  catch (e) { toast(e.message); }
+}
+function followupPanel() {
+  if (!followupSel || !followupPkg) return '';
+  const pkg = followupPkg;
+  const vars = ['cliente', 'objeto', 'parcela', 'valor', 'vencimento', 'saldo', 'pix', 'credor', 'responsavel', 'oferta', 'validade'];
+  return `<section class="card" id="followup-panel" style="border-color:#16a34a">
+    <h2>Follow-up — ${esc(pkg.clientName)}</h2>
+    ${pkg.item ? `<p class="small muted">${esc(pkg.item)}${pkg.installmentN ? ' · parcela ' + pkg.installmentN : ''}${pkg.dueDate ? ' · vence ' + fmtDate(pkg.dueDate) : ''}${pkg.amountCents ? ' · ' + brl(pkg.amountCents) : ''}</p>` : ''}
+    ${pkg.remindedToday ? '<p><span class="badge parcial">já lembrado hoje</span></p>' : ''}
+    <label>Tipo de mensagem</label>
+    <div class="tabs" style="grid-template-columns:repeat(4,1fr)">
+      ${Object.entries(FOLLOWUP_KIND_LABELS).map(([k, label]) => `<button type="button" data-fu-kind="${k}" class="${followupForm.kind === k ? 'active' : ''}">${label}</button>`).join('')}
+    </div>
+    ${followupForm.kind === 'promocao' ? `
+      <label>Oferta / novidade (opcional)</label>
+      <input id="fu-offer" maxlength="300" placeholder="Ex.: chegou mercadoria nova, condições no crediário" value="${esc(followupForm.offer)}">
+      <label>Válido até (opcional)</label>
+      <input id="fu-valid" type="date" value="${esc(followupForm.validUntil)}">` : ''}
+    ${followupForm.kind === 'manual' ? `
+      <label>Seu texto (pode usar as variáveis)</label>
+      <textarea id="fu-manual" maxlength="1500" placeholder="Olá, {cliente}! ...">${esc(followupForm.manualText)}</textarea>
+      <div class="row" style="margin:6px 0">${vars.map((v) => `<button type="button" class="btn secondary smallbtn" data-fu-var="{${v}}">{${v}}</button>`).join('')}</div>` : ''}
+    ${(followupForm.kind === 'promocao' || followupForm.kind === 'manual') ? `
+      <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="fu-include-pix" style="width:auto;min-height:auto" ${followupForm.includePix ? 'checked' : ''}> Incluir Pix copia e cola + QR Code</label>
+      <label>Valor do Pix (R$, se incluir)</label>
+      <input id="fu-custom-amount" inputmode="decimal" placeholder="${pkg.amountCents ? (pkg.amountCents / 100).toFixed(2).replace('.', ',') : '0,00'}" value="${esc(followupForm.customAmount)}">` : ''}
+    <p><button class="btn secondary" type="button" id="fu-regenerate">Gerar prévia</button></p>
+    <label>Mensagem pronta (prévia final)</label>
+    <textarea id="fu-message" readonly style="min-height:150px">${esc(pkg.message)}</textarea>
+    ${pkg.missingPix ? `<div class="error">Sem chave Pix completa nos Ajustes (chave, responsável e cidade): a mensagem foi gerada sem QR Code. <button class="btn secondary smallbtn" type="button" data-go="ajustes">Preencher Ajustes</button></div>` : ''}
+    ${pkg.qrSvg ? `<div class="qrbox">${pkg.qrSvg}<p class="small muted">QR Code Pix de ${brl(pkg.pixAmountCents)} — mostre, baixe ou envie junto com a mensagem.</p></div>` : ''}
+    <div class="row">
+      <button class="btn" type="button" id="fu-copy-message">Copiar mensagem completa</button>
+      ${pkg.pixPayload ? '<button class="btn secondary" type="button" id="fu-copy-pix">Copiar Pix copia e cola</button>' : ''}
+    </div>
+    <div class="row" style="margin-top:10px">
+      ${pkg.qrSvg ? '<button class="btn secondary" type="button" id="fu-download-qr">Baixar QR Code</button>' : ''}
+      ${digits(pkg.clientWhatsapp) ? `<a class="btn" target="_blank" rel="noopener" id="fu-whatsapp" href="${esc(waLink(pkg.clientWhatsapp, pkg.message))}">Abrir WhatsApp</a>` : ''}
+    </div>
+    <div class="row" style="margin-top:10px">
+      ${canWrite() && !pkg.remindedToday ? '<button class="btn ghost" type="button" id="fu-mark">Marcar como lembrado</button>' : ''}
+      ${canWrite() && pkg.remindedToday && pkg.lastFollowupId ? `<button class="btn ghost" type="button" data-fu-undo="${pkg.lastFollowupId}">Desfazer registro de hoje</button>` : ''}
+      <button class="btn ghost" type="button" id="fu-close">Fechar</button>
+    </div>
+    <p class="small muted">Nada é enviado automaticamente: você copia ou abre o WhatsApp e envia. A confirmação do Pix continua manual, ao registrar o pagamento.</p>
+  </section>`;
+}
+
 // ---------------- telas ----------------
 function renderAuth(error = '') {
   app.innerHTML = `<main class="auth"><section class="card">
     <h1>Prestanista</h1>
     <p class="muted">O carnê digital de quem vende no crediário. Clientes, parcelas, pagamentos e cobranças — sem cartão de papel e sem bagunça.</p>
+    <p><span class="badge">7 dias grátis</span> <span class="small muted">uso completo, sem cartão. Depois: R$ 19,90/mês ou R$ 149,90/ano.</span></p>
     <div class="tabs">
       <button type="button" data-auth="login" class="${authMode === 'login' ? 'active' : ''}">Entrar</button>
       <button type="button" data-auth="register" class="${authMode === 'register' ? 'active' : ''}">Criar conta</button>
@@ -69,7 +170,7 @@ function renderAuth(error = '') {
       <input id="email" type="email" required maxlength="160" placeholder="voce@email.com" autocomplete="email">
       <label for="password">Senha</label>
       <input id="password" type="password" required minlength="8" placeholder="Mínimo de 8 caracteres" autocomplete="${authMode === 'register' ? 'new-password' : 'current-password'}">
-      <p><button class="btn" type="submit">${authMode === 'register' ? 'Criar minha conta grátis' : 'Entrar no Prestanista'}</button></p>
+      <p><button class="btn" type="submit">${authMode === 'register' ? 'Começar 7 dias grátis' : 'Entrar no Prestanista'}</button></p>
       <p class="small muted">Cada conta vê somente os próprios clientes e carnês. Guarde sua senha: nesta versão de teste ainda não há recuperação de senha por e-mail.</p>
     </form></section></main>`;
   app.querySelectorAll('[data-auth]').forEach((b) => b.onclick = () => { authMode = b.dataset.auth; renderAuth(); });
@@ -92,7 +193,7 @@ function header() {
   return `<header class="top"><h1>Prestanista</h1><p>${esc(state.user.settings.businessName)} · ${esc(state.user.settings.ownerName)}</p></header>`;
 }
 function nav() {
-  const items = [['inicio', '🏠', 'Início'], ['clientes', '👥', 'Clientes'], ['cobrancas', '📣', 'Cobranças'], ['relatorios', '📊', 'Relatórios'], ['ajustes', '⚙️', 'Ajustes']];
+  const items = [['inicio', '🏠', 'Início'], ['clientes', '👥', 'Clientes'], ['cobrancas', '📣', 'Cobranças'], ['relatorios', '📊', 'Relatórios'], ['planos', '💎', 'Planos'], ['ajustes', '⚙️', 'Ajustes']];
   return `<nav class="nav">${items.map(([v, icon, label]) => `<button type="button" data-view="${v}" class="${view === v ? 'active' : ''}"><span>${icon}</span>${label}</button>`).join('')}</nav>`;
 }
 function saleCard(sale) {
@@ -105,7 +206,8 @@ function saleCard(sale) {
     <span>Pago<br><span class="money">${brl(sale.downPaymentCents + sale.paidCents)}</span></span>
     <span>Resta<br><span class="money">${brl(sale.remainingCents)}</span></span></div>
     ${sale.nextInstallment ? `<p class="small muted">Próxima parcela ${sale.nextInstallment.n}: ${brl(sale.nextInstallment.remainingCents)} · vence ${fmtDate(sale.nextInstallment.dueDate)}</p>` : '<p class="small muted">Carnê quitado 🎉</p>'}
-    <button class="btn secondary" type="button" data-open-sale="${sale.id}">Abrir carnê</button></article>`;
+    <div class="row"><button class="btn secondary" type="button" data-open-sale="${sale.id}">Abrir carnê</button>
+    ${sale.remainingCents > 0 ? `<button class="btn" type="button" data-followup-sale="${sale.id}">Follow-up</button>` : ''}</div></article>`;
 }
 function dueSales(filterFn) {
   return state.sales.filter((s) => s.remainingCents > 0 && s.nextInstallment && filterFn(s.nextInstallment));
@@ -130,8 +232,8 @@ function viewInicio() {
   </div>
   ${empty ? `<section class="card empty"><h2>Comece por aqui</h2>
     <p>Cadastre seu primeiro cliente e a primeira venda, ou carregue dados de exemplo para conhecer o Prestanista.</p>
-    <p><button class="btn" type="button" data-go="clientes">Cadastrar cliente</button></p>
-    <button class="btn ghost" type="button" id="load-examples">Carregar dados de exemplo</button></section>` : ''}
+    ${canWrite() ? `<p><button class="btn" type="button" data-go="clientes">Cadastrar cliente</button></p>
+    <button class="btn ghost" type="button" id="load-examples">Carregar dados de exemplo</button>` : '<p>Ative um plano para começar a cadastrar.</p><button class="btn" type="button" data-go="planos">Ver planos</button>'}</section>` : ''}
   <section class="card"><h2>Cobranças de hoje (${fmtDate(today)})</h2>
     ${dueToday.length ? dueToday.map(saleCard).join('') : '<p class="muted">Nenhuma parcela vencendo hoje.</p>'}</section>
   <section class="card"><h2>Próximos 7 dias</h2>
@@ -150,13 +252,13 @@ function viewClientes() {
     ${list.map((c) => `<article class="item"><h3>${esc(c.name)} ${c.example ? '<span class="badge">exemplo</span>' : ''}</h3>
       <div class="small muted">${esc(c.whatsapp || 'sem WhatsApp')} · ${esc(c.neighborhood || 'sem bairro')}</div>
       <div>Saldo devedor: <span class="money">${brl(c.debtCents)}</span>${c.overdueCents ? ` · <span style="color:#b91c1c">atrasado ${brl(c.overdueCents)}</span>` : ''}</div>
-      <div class="row" style="margin-top:10px">
+      ${canWrite() ? `<div class="row" style="margin-top:10px">
         <button class="btn smallbtn" type="button" data-new-sale="${c.id}">Nova venda</button>
         <button class="btn secondary smallbtn" type="button" data-edit-client="${c.id}">Editar</button>
         <button class="btn ghost smallbtn" type="button" data-del-client="${c.id}">Apagar</button>
-      </div></article>`).join('') || '<p class="muted">Nenhum cliente encontrado.</p>'}
+      </div>` : ''}</article>`).join('') || '<p class="muted">Nenhum cliente encontrado.</p>'}
     </section>
-    <section class="card"><h2 id="client-form-title">Novo cliente</h2><form id="client-form">
+    ${canWrite() ? `<section class="card"><h2 id="client-form-title">Novo cliente</h2>` : `<section class="card"><h2>Modo leitura</h2><p class="muted">Teste encerrado: consulta liberada, cadastro bloqueado até ativar um plano.</p><button class="btn" type="button" data-go="planos">Ver planos</button></section><section class="card" hidden><h2 id="client-form-title">Novo cliente</h2>`}<form id="client-form">
       <input type="hidden" id="cf-id">
       <label>Nome *</label><input id="cf-name" required maxlength="120" placeholder="Nome do cliente">
       <label>WhatsApp</label><input id="cf-whatsapp" maxlength="30" inputmode="tel" placeholder="(92) 9 9999-9999">
@@ -212,7 +314,7 @@ function viewCarne(sale) {
       <td class="money">${brl(i.paidCents)}</td><td class="money">${brl(i.remainingCents)}</td>
       <td><span class="badge ${esc(i.status)}">${esc(i.status)}</span></td></tr>`).join('')}
   </table></section>
-  ${sale.remainingCents > 0 ? `<section class="card"><h2>Registrar pagamento</h2><form id="pay-form">
+  ${sale.remainingCents > 0 && canWrite() ? `<section class="card"><h2>Registrar pagamento</h2><form id="pay-form">
     <div class="row"><span><label>Valor recebido (R$) *</label>
       <input id="pf-amount" required inputmode="decimal" value="${sale.nextInstallment ? (sale.nextInstallment.remainingCents / 100).toFixed(2).replace('.', ',') : ''}"></span>
       <span><label>Data</label><input id="pf-date" type="date" value="${state.today}"></span></div>
@@ -220,45 +322,47 @@ function viewCarne(sale) {
     <label>Observação</label><input id="pf-note" maxlength="300" placeholder="Opcional">
     <p class="small muted">Pode pagar parcial ou mais que a parcela: o valor abate as parcelas seguintes automaticamente.</p>
     <p><button class="btn" type="submit">Confirmar pagamento</button></p></form></section>
-  <section class="card"><h2>Cobrar no WhatsApp</h2>
+  <section class="card"><h2>Cobrar no WhatsApp</h2><p><button class="btn" type="button" data-followup-sale="${sale.id}">Follow-up com Pix + QR Code</button></p>
     <textarea id="charge-msg" readonly>${esc(msg)}</textarea>
     <p class="row"><button class="btn secondary" type="button" id="copy-charge">Copiar mensagem</button>
     ${digits(c.whatsapp) ? `<a class="btn" target="_blank" rel="noopener" href="${esc(waLink(c.whatsapp, msg))}">Abrir conversa</a>` : ''}</p>
-    <p class="small muted">O Prestanista só monta a mensagem. Quem envia é você.</p></section>` : '<section class="card"><h2>Carnê quitado 🎉</h2><p class="muted">Nada mais a cobrar deste carnê.</p></section>'}
+    <p class="small muted">O Prestanista só monta a mensagem. Quem envia é você.</p></section>` : sale.remainingCents > 0 ? `<section class="card"><h2>Modo leitura</h2><p class="muted">Teste encerrado: registrar pagamento só com plano ativo. Você pode copiar a cobrança e exportar seus dados.</p><p><button class="btn" type="button" data-go="planos">Ativar plano</button></p><textarea id="charge-msg" readonly>${esc(msg)}</textarea><p class="row"><button class="btn secondary" type="button" id="copy-charge">Copiar mensagem</button>${digits(c.whatsapp) ? `<a class="btn" target="_blank" rel="noopener" href="${esc(waLink(c.whatsapp, msg))}">Abrir conversa</a>` : ''}</p></section>` : '<section class="card"><h2>Carnê quitado 🎉</h2><p class="muted">Nada mais a cobrar deste carnê.</p></section>'}
   <section class="card"><h2>Pagamentos</h2>
     ${sale.payments.length ? sale.payments.slice().reverse().map((p) => `<article class="item">
       <strong>${brl(p.amountCents)}</strong> · ${esc(p.method)} · ${fmtDate(p.date)} ${p.note ? '· ' + esc(p.note) : ''}
       <div class="row" style="margin-top:8px">
         <button class="btn secondary smallbtn" type="button" data-receipt="${p.id}">Copiar recibo</button>
-        <button class="btn ghost smallbtn" type="button" data-void="${p.id}">Estornar</button>
+        ${canWrite() ? `<button class="btn ghost smallbtn" type="button" data-void="${p.id}">Estornar</button>` : ''}
       </div></article>`).join('') : '<p class="muted">Nenhum pagamento ainda.</p>'}
     ${state.payments.filter((p) => p.saleId === sale.id && p.voided).map((p) => `<p class="small muted"><s>${brl(p.amountCents)} · ${fmtDate(p.date)}</s> (estornado)</p>`).join('')}
   </section>
   <section class="card"><button class="btn ghost" type="button" data-go="inicio">Voltar</button>
-  <p><button class="btn danger" type="button" id="del-sale">Apagar este carnê</button></p></section>`;
+  ${canWrite() ? '<p><button class="btn danger" type="button" id="del-sale">Apagar este carnê</button></p>' : ''}</section>`;
 }
 
 function viewCobrancas() {
-  const today = state.today, tomorrow = addDays(today, 1);
-  const groups = {
-    hoje: dueSales((i) => i.dueDate === today),
-    amanha: dueSales((i) => i.dueDate === tomorrow),
-    atrasadas: state.sales.filter((s) => s.overdueCents > 0),
-  };
-  const list = groups[chargeTab] || [];
-  return `<section class="card"><h2>Cobranças</h2>
+  const queues = followupData ? followupData.queues : { '5dias': [], '1dia': [], hoje: [], atraso: [], retorno: [] };
+  const tabs = [['5dias', 'Em 5 dias'], ['1dia', 'Amanhã'], ['hoje', 'Hoje'], ['atraso', 'Atrasados'], ['retorno', 'Clientes antigos']];
+  if (!tabs.some(([k]) => k === chargeTab)) chargeTab = '5dias';
+  const list = queues[chargeTab] || [];
+  const lead = state.user.settings.followupLeadDays;
+  return `${followupPanel()}<section class="card"><h2>Follow-up e cobranças</h2>
+    <p class="small muted">Lembrete padrão: <strong>${lead === 1 ? '1 dia antes' : '5 dias antes'}</strong> do vencimento (mude nos Ajustes). Toque em <strong>Follow-up</strong> para gerar mensagem, Pix copia e cola e QR Code prontos para copiar.</p>
     <div class="tabs" style="grid-template-columns:repeat(3,1fr)">
-      ${[['hoje', 'Hoje'], ['amanha', 'Amanhã'], ['atrasadas', 'Atrasadas']].map(([k, label]) =>
-        `<button type="button" data-charge="${k}" class="${chargeTab === k ? 'active' : ''}">${label} (${groups[k].length})</button>`).join('')}
+      ${tabs.map(([k, label]) => `<button type="button" data-charge="${k}" class="${chargeTab === k ? 'active' : ''}">${label} (${(queues[k] || []).length})</button>`).join('')}
     </div>
-    ${list.map((sale) => { const c = clientOf(sale); const msg = chargeMessage(sale); return `<article class="item">
-      <h3>${esc(c.name)}</h3><div>${esc(sale.item)}</div>
-      <div class="small muted">Parcela ${sale.nextInstallment ? sale.nextInstallment.n : '—'} · ${sale.nextInstallment ? brl(sale.nextInstallment.remainingCents) : ''} · vence ${sale.nextInstallment ? fmtDate(sale.nextInstallment.dueDate) : '—'} · resta ${brl(sale.remainingCents)}</div>
+    ${list.map((item) => `<article class="item">
+      <h3>${esc(item.clientName)} ${item.remindedToday ? '<span class="badge parcial">já lembrado hoje</span>' : ''}</h3>
+      ${item.type === 'retorno'
+        ? `<div class="small muted">Sem saldo devedor · último movimento ${fmtDate(item.lastActivityDate)} (${item.idleDays} dias)${item.item ? ' · último objeto: ' + esc(item.item) : ''}</div>`
+        : `<div>${esc(item.item || '')}</div>
+           <div class="small muted">Parcela ${item.installmentN} de ${item.installmentsCount} · <strong>${brl(item.amountCents)}</strong> · vence ${fmtDate(item.dueDate)} · resta ${brl(item.remainingCents)}</div>`}
+      ${item.lastFollowupAt && !item.remindedToday ? `<div class="small muted">Último follow-up: ${new Date(item.lastFollowupAt).toLocaleString('pt-BR', { timeZone: 'America/Boa_Vista' })}</div>` : ''}
       <div class="row" style="margin-top:10px">
-        <button class="btn secondary smallbtn" type="button" data-copy-charge="${sale.id}">Copiar mensagem</button>
-        ${digits(c.whatsapp) ? `<a class="btn smallbtn" target="_blank" rel="noopener" href="${esc(waLink(c.whatsapp, msg))}">WhatsApp</a>` : ''}
-        <button class="btn ghost smallbtn" type="button" data-open-sale="${sale.id}">Carnê</button>
-      </div></article>`; }).join('') || '<p class="muted">Nada aqui. 🎉</p>'}
+        <button class="btn smallbtn" type="button" data-followup-item="${esc(item.type)}|${esc(item.saleId || '')}|${esc(item.clientId)}">Follow-up</button>
+        ${item.saleId ? `<button class="btn ghost smallbtn" type="button" data-open-sale="${item.saleId}">Carnê</button>` : ''}
+        ${canWrite() && item.remindedToday && item.lastFollowupId ? `<button class="btn ghost smallbtn" type="button" data-fu-undo="${item.lastFollowupId}">Desfazer</button>` : ''}
+      </div></article>`).join('') || '<p class="muted">Nada nesta fila. 🎉</p>'}
   </section>`;
 }
 
@@ -285,9 +389,17 @@ function viewAjustes() {
     <label>Responsável</label><input id="st-owner" maxlength="120" value="${esc(s.ownerName)}">
     <label>Seu WhatsApp</label><input id="st-whatsapp" maxlength="30" inputmode="tel" value="${esc(s.whatsapp)}" placeholder="(92) 9 9999-9999">
     <label>Chave Pix para cobrança</label><input id="st-pix" maxlength="160" value="${esc(s.pixKey)}" placeholder="CPF, telefone, e-mail ou chave aleatória">
+    <label>Cidade do recebedor Pix (para o QR Code)</label><input id="st-pix-city" maxlength="60" value="${esc(s.pixCity || 'Manaus')}" placeholder="Manaus">
+    <label>Lembrete de follow-up padrão</label><select id="st-lead">
+      <option value="5" ${Number(s.followupLeadDays) === 5 ? 'selected' : ''}>5 dias antes do vencimento</option>
+      <option value="1" ${Number(s.followupLeadDays) === 1 ? 'selected' : ''}>1 dia antes do vencimento</option></select>
     <label>Mensagem padrão de cobrança</label><textarea id="st-message" maxlength="600">${esc(s.messageTemplate)}</textarea>
-    <p class="small muted">Use {cliente}, {objeto}, {parcela}, {valor}, {vencimento}, {saldo} e {pix} — o Prestanista troca pelos dados de cada carnê.</p>
-    <p><button class="btn" type="submit">Salvar ajustes</button></p></form></section>
+    <label>Follow-up: lembrete (antes do vencimento)</label><textarea id="st-fu-reminder" maxlength="800">${esc(s.followupReminderTemplate || '')}</textarea>
+    <label>Follow-up: cobrança (hoje/atraso)</label><textarea id="st-fu-charge" maxlength="800">${esc(s.followupChargeTemplate || '')}</textarea>
+    <label>Follow-up: promoção (clientes antigos/atuais)</label><textarea id="st-fu-promo" maxlength="800">${esc(s.followupPromoTemplate || '')}</textarea>
+    <p class="small muted">Use {cliente}, {objeto}, {parcela}, {valor}, {vencimento}, {saldo}, {pix}, {credor}, {responsavel}, {oferta} e {validade} — o Prestanista troca pelos dados de cada carnê. Na mensagem manual você também pode digitar seu próprio texto com essas variáveis.</p>
+    ${canWrite() ? '<p><button class="btn" type="submit">Salvar ajustes</button></p>' : '<p class="muted">Modo leitura: salvar ajustes só com plano ativo.</p>'}</form></section>
+  ${subscriptionBanner()}
   <section class="card"><h2>Dados de exemplo</h2>
     ${hasExamples ? '<p>Os exemplos estão carregados (marcados como “exemplo”).</p><button class="btn danger" type="button" id="clear-examples">Apagar exemplos e começar do zero</button>'
       : '<p class="muted">Nenhum exemplo carregado. Sua conta está só com dados reais.</p><button class="btn secondary" type="button" id="load-examples">Carregar dados de exemplo</button>'}
@@ -297,17 +409,48 @@ function viewAjustes() {
     <button class="btn ghost" type="button" id="logout">Sair da conta</button></section>`;
 }
 
+function viewPlanos() {
+  const sub = subscription();
+  const statusText = !sub ? ''
+    : sub.status === 'trial' ? `Você está no <strong>teste gratuito</strong>: restam <strong>${sub.daysRemaining} dia(s)</strong>, uso completo até <strong>${fmtDateTime(sub.trialEndsAt)}</strong>.`
+    : sub.status === 'active' ? `Seu plano <strong>${esc(sub.plan || '')}</strong> está ativo até <strong>${fmtDateTime(sub.currentEndsAt)}</strong> (${sub.daysRemaining} dia(s) restantes). Renovar antes soma os dias, você não perde nada.`
+    : 'Seu <strong>teste gratuito terminou</strong>. Seus dados estão salvos em modo leitura (consultar e exportar). Ative um plano para voltar a cadastrar clientes, vendas e pagamentos.';
+  return `<section class="card"><h2>Planos do Prestanista</h2>
+    <p>${statusText}</p>
+    <p class="small muted">Conta: ${esc(state.user.email)} · Teste iniciado em ${sub ? fmtDateTime(sub.trialStartedAt) : '—'} · fim do teste: ${sub ? fmtDateTime(sub.trialEndsAt) : '—'}</p>
+  </section>
+  <section class="card"><h2>🎁 Teste gratuito</h2>
+    <div class="big">7 dias grátis</div>
+    <p>Uso completo a partir do cadastro, sem cartão. Conheça o carnê digital com seus clientes de verdade.</p>
+  </section>
+  <section class="card"><h2>Mensal</h2>
+    <div class="big">R$ 19,90<span class="small muted">/mês</span></div>
+    <p>30 dias de uso completo. Ideal para começar sem compromisso longo.</p>
+    <a class="btn" target="_blank" rel="noopener" href="${esc(planWaLink('Mensal', 'R$ 19,90/mês'))}">Ativar mensal no WhatsApp</a>
+  </section>
+  <section class="card" style="border-color:#16a34a"><span class="badge">mais vantajoso</span><h2>Anual</h2>
+    <div class="big">R$ 149,90<span class="small muted">/ano</span></div>
+    <p>365 dias de uso completo: sai por <strong>R$ 12,49/mês</strong> e você economiza <strong>R$ 88,90</strong> no ano (12 × R$ 19,90 = R$ 238,80).</p>
+    <a class="btn" target="_blank" rel="noopener" href="${esc(planWaLink('Anual', 'R$ 149,90/ano'))}">Ativar anual no WhatsApp</a>
+  </section>
+  <section class="card"><h2>Como ativa?</h2>
+    <p>Toque no plano, fale com o Deulen no WhatsApp <strong>(92) 98600-1217</strong> e combine o pagamento (Pix). Confirmado o pagamento, ele ativa sua conta e os dias somam ao que você ainda tiver de teste ou plano — nada se perde. Sem cobrança automática escondida.</p>
+    <p class="small muted">Mesmo sem plano ativo, seus dados nunca são apagados: você continua podendo entrar, consultar e exportar em CSV.</p>
+  </section>`;
+}
+
 function render() {
   if (!state) return renderAuth();
   let body = '';
   if (selectedSaleId && saleOf(selectedSaleId)) body = viewCarne(saleOf(selectedSaleId));
   else if (view === 'inicio') body = viewInicio();
   else if (view === 'clientes') body = viewClientes();
-  else if (view === 'nova-venda') body = viewNovaVenda(window._preselectedClient);
+  else if (view === 'nova-venda') body = canWrite() ? viewNovaVenda(window._preselectedClient) : viewPlanos();
   else if (view === 'cobrancas') body = viewCobrancas();
   else if (view === 'relatorios') body = viewRelatorios();
+  else if (view === 'planos') body = viewPlanos();
   else if (view === 'ajustes') body = viewAjustes();
-  app.innerHTML = header() + `<main class="wrap">${body}</main>` + nav();
+  app.innerHTML = header() + `<main class="wrap">${view === 'planos' ? '' : subscriptionBanner()}${body}</main>` + nav();
   bind();
   window.scrollTo(0, 0);
 }
@@ -320,6 +463,75 @@ function bind() {
   app.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => { saleFilter = b.dataset.filter; render(); });
   app.querySelectorAll('[data-charge]').forEach((b) => b.onclick = () => { chargeTab = b.dataset.charge; render(); });
   app.querySelectorAll('[data-copy-charge]').forEach((b) => b.onclick = () => copyText(chargeMessage(saleOf(b.dataset.copyCharge)), 'Mensagem de cobrança copiada!'));
+
+  app.querySelectorAll('[data-followup-sale]').forEach((b) => b.onclick = () => {
+    const sale = saleOf(b.dataset.followupSale); if (!sale) return;
+    view = 'cobrancas'; selectedSaleId = null;
+    openFollowup({ type: followupTypeForSale(sale), saleId: sale.id, clientId: sale.clientId });
+  });
+  app.querySelectorAll('[data-followup-item]').forEach((b) => b.onclick = () => {
+    const [type, saleId, clientId] = b.dataset.followupItem.split('|');
+    openFollowup({ type, saleId: saleId || null, clientId });
+  });
+  app.querySelectorAll('[data-fu-kind]').forEach((b) => b.onclick = async () => {
+    followupForm.kind = b.dataset.fuKind;
+    if (followupForm.kind === 'manual' && !followupForm.manualText && followupPkg) {
+      followupForm.manualText = followupPkg.message.split('\n\nPix copia e cola')[0];
+    }
+    try { await generateFollowup(); } catch (e) { if (followupForm.kind !== 'manual') toast(e.message); }
+    render(); document.getElementById('followup-panel')?.scrollIntoView({ behavior: 'smooth' });
+  });
+  app.querySelectorAll('[data-fu-var]').forEach((b) => b.onclick = () => {
+    const ta = document.getElementById('fu-manual'); if (!ta) return;
+    const start = ta.selectionStart || ta.value.length;
+    ta.value = ta.value.slice(0, start) + b.dataset.fuVar + ta.value.slice(ta.selectionEnd || start);
+    followupForm.manualText = ta.value; ta.focus();
+  });
+  const fuRegenerate = document.getElementById('fu-regenerate');
+  if (fuRegenerate) fuRegenerate.onclick = async () => {
+    followupForm.offer = document.getElementById('fu-offer')?.value || followupForm.offer;
+    followupForm.validUntil = document.getElementById('fu-valid')?.value || '';
+    followupForm.manualText = document.getElementById('fu-manual')?.value || followupForm.manualText;
+    followupForm.includePix = Boolean(document.getElementById('fu-include-pix')?.checked);
+    followupForm.customAmount = document.getElementById('fu-custom-amount')?.value || '';
+    try { await generateFollowup(); render(); toast('Prévia atualizada!'); document.getElementById('followup-panel')?.scrollIntoView({ behavior: 'smooth' }); }
+    catch (e) { toast(e.message); }
+  };
+  const fuCopyMessage = document.getElementById('fu-copy-message');
+  if (fuCopyMessage) fuCopyMessage.onclick = () => copyText(followupPkg.message, 'Mensagem completa copiada!');
+  const fuCopyPix = document.getElementById('fu-copy-pix');
+  if (fuCopyPix) fuCopyPix.onclick = () => copyText(followupPkg.pixPayload, 'Pix copia e cola copiado!');
+  const fuDownloadQr = document.getElementById('fu-download-qr');
+  if (fuDownloadQr) fuDownloadQr.onclick = () => {
+    const blob = new Blob([followupPkg.qrSvg], { type: 'image/svg+xml' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'prestanista-pix-qr.svg';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast('QR Code baixado!');
+  };
+  const fuMark = document.getElementById('fu-mark');
+  if (fuMark) fuMark.onclick = async () => {
+    try {
+      await api('/api/followups', { method: 'POST', body: JSON.stringify({
+        type: followupSel.type, saleId: followupSel.saleId, clientId: followupSel.clientId,
+        messageKind: followupForm.kind, manualText: followupForm.manualText,
+        offer: followupForm.offer, validUntil: followupForm.validUntil,
+        includePix: followupForm.includePix, customAmount: followupForm.customAmount, channel: 'whatsapp',
+      }) });
+      await loadState(); await generateFollowup(); render(); toast('Follow-up registrado!');
+    } catch (e) { toast(e.message); }
+  };
+  app.querySelectorAll('[data-fu-undo]').forEach((b) => b.onclick = async () => {
+    try {
+      await api('/api/followups/' + b.dataset.fuUndo, { method: 'DELETE' });
+      await loadState(); if (followupSel) await generateFollowup().catch(() => {});
+      render(); toast('Registro de follow-up desfeito.');
+    } catch (e) { toast(e.message); }
+  });
+  const fuClose = document.getElementById('fu-close');
+  if (fuClose) fuClose.onclick = () => { followupSel = null; followupPkg = null; render(); };
 
   const loadEx = document.getElementById('load-examples');
   if (loadEx) loadEx.onclick = async () => { try { await api('/api/examples', { method: 'POST', body: '{}' }); await refresh('Exemplos carregados.'); } catch (e) { toast(e.message); } };
@@ -424,7 +636,7 @@ function bind() {
   if (settingsForm) settingsForm.onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api('/api/settings', { method: 'PUT', body: JSON.stringify({ businessName: v('st-business'), ownerName: v('st-owner'), whatsapp: v('st-whatsapp'), pixKey: v('st-pix'), messageTemplate: v('st-message') }) });
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify({ businessName: v('st-business'), ownerName: v('st-owner'), whatsapp: v('st-whatsapp'), pixKey: v('st-pix'), pixCity: v('st-pix-city'), followupLeadDays: Number(v('st-lead')), messageTemplate: v('st-message'), followupReminderTemplate: v('st-fu-reminder'), followupChargeTemplate: v('st-fu-charge'), followupPromoTemplate: v('st-fu-promo') }) });
       await refresh('Ajustes salvos!');
     } catch (err) { toast(err.message); }
   };

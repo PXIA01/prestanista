@@ -3,17 +3,19 @@
 Aplicativo mobile (web, abre no navegador do celular) para prestamistas que vendem
 produtos no crediário, substituindo o cartão de papel: clientes, carnês, parcelas
 semanais/quinzenais/mensais, pagamentos parciais, saldo “resta” automático,
-cobranças de hoje/amanhã/atrasadas com mensagem pronta para WhatsApp, relatórios
+follow-up de lembretes/cobranças/promoções com mensagem, Pix copia e cola e QR Code prontos para copiar, relatórios
 e exportação CSV. Cada prestamista tem sua conta e só vê os próprios dados.
 
-**Estado honesto (15/12/2026):** código adaptado para **Netlify Free + Neon
-Postgres Free** (sem cartão), testado localmente com 72 testes automatizados
-(38 modo arquivo + 15 modo Postgres com fake + 19 da entrada Netlify Functions
-com fake, sem credencial real). O repositório público `PXIA01/prestanista`
-está no commit `07dadf7` (versão Render); **falta o novo commit desta adaptação
-e o deploy guiado na Netlify**. Nada desta versão foi publicado ainda.
-O cadastro do Neon parou antes numa verificação do Cloudflare — a conta do
-Neon ainda precisa ser criada/confirmada no deploy guiado.
+**Estado honesto (16/12/2026):** código adaptado para **Netlify Free + Neon
+Postgres Free** (sem cartão), com **7 dias grátis + planos mensal/anual** e **follow-up completo**,
+testado localmente com 162 testes automatizados (38 modo arquivo + 15 modo
+Postgres com fake + 25 da entrada Netlify Functions com fake + 38 de
+assinatura + 46 de follow-up/Pix/QR, sem credencial real). O repositório público `PXIA01/prestanista`
+já tem a adaptação Netlify commitada e o projeto Neon foi criado, mas
+**`prestanista.netlify.app` ainda não foi publicado** (respondia 404 em
+16/12/2026): falta colar a `DATABASE_URL` nas variáveis da Netlify, definir
+também `ADMIN_ACTIVATION_SECRET` e fazer o deploy guiado. Nada desta versão
+está no ar ainda.
 
 ## Arquitetura de hospedagem (decisão do Deulen: “Vamos a netlify”)
 
@@ -90,10 +92,110 @@ ser confirmado na tela de planos ao criar a conta, sem cadastrar cartão:
   parado. Não é o ~1 minuto do Render, mas avisar os testadores.
 - Sem recuperação de senha por e-mail ainda: quem esquecer a senha perde o
   acesso nesta versão. Avisar e guardar a senha.
-- Sem cobrança/assinatura do próprio Prestanista ainda: teste gratuito para
-  validar antes de definir preço e checkout.
+- **Assinatura manual, sem checkout automático:** 7 dias grátis a partir do
+  cadastro; depois **R$ 19,90/mês** (30 dias) ou **R$ 149,90/ano** (365 dias,
+  economia de R$ 88,90/ano). O cliente chama Deulen no WhatsApp
+  (92) 98600-1217 pelo botão da tela de Planos, paga por fora (Pix) e Deulen
+  ativa a conta pelo endpoint admin protegido (ver abaixo). Não há cobrança
+  automática nem renovação automática nesta versão.
 - Backup: exportar CSV pelo app de tempos em tempos; o Neon Free não substitui
   backup próprio dos dados dos prestamistas.
+
+## Teste de 7 dias e planos (mensal/anual)
+
+- Conta nova nasce em **teste gratuito de 7 dias corridos** a partir do
+  cadastro, com uso completo. O app mostra dias restantes e a data final no
+  topo e na tela **Planos**.
+- Conta antiga (criada antes dos planos) ganha os 7 dias a partir da
+  **primeira entrada após a atualização** — ninguém é bloqueado de surpresa.
+- Ao vencer o teste sem plano ativo, a conta entra em **modo leitura**:
+  login, consulta de clientes/carnês, relatórios e exportação CSV continuam;
+  cadastrar/editar/apagar, registrar/estornar pagamento, salvar ajustes e
+  mexer em exemplos respondem `402 SUBSCRIPTION_EXPIRED`. **Nenhum dado é
+  apagado** e os carnês não ficam presos.
+- Tela **Planos**: 7 dias grátis, Mensal **R$ 19,90**, Anual **R$ 149,90**
+  (R$ 12,49/mês, economia de R$ 88,90/ano) e botão de WhatsApp para
+  (92) 98600-1217 já com e-mail da conta e plano escolhido na mensagem.
+- Ativar/renovar **soma dias a partir do maior entre hoje e o vencimento
+  atual** (teste ou plano): ativar no meio do teste não perde os dias
+  gratuitos, e renovar antes de vencer não perde dias pagos. Mensal soma
+  30 dias, anual soma 365 dias. Plano, início/fim e histórico de ativações
+  ficam registrados na conta.
+
+## Follow-up: lembretes, cobrança, promoção e manual
+
+Na tela **Cobranças** ficam as filas de follow-up, calculadas pela data de
+vencimento da próxima parcela com saldo (fuso `America/Boa_Vista`):
+
+- **Em 5 dias** e **Amanhã (1 dia antes)**: lembrete antes do vencimento. Nos
+  Ajustes o prestamista escolhe a antecedência padrão (5 ou 1 dia), que define
+  a fila aberta primeiro; as duas filas ficam sempre visíveis.
+- **Hoje** e **Atrasados**: cobrança do vencimento/atraso. Parcela parcial
+  cobra só o saldo da parcela; no atraso, o valor é a soma das parcelas
+  vencidas com saldo. Parcela quitada sai da fila.
+- **Clientes antigos**: sem saldo devedor e sem compra/pagamento há 60+ dias
+  (ou cadastrados há 30+ dias sem nunca comprar). A mensagem é de
+  retorno/promoção, **sem inventar dívida, desconto ou produto**.
+
+O botão **Follow-up** (na fila, no cartão do carnê e dentro do carnê) gera em
+um toque o pacote pronto para copiar e colar:
+
+1. **Tipo de mensagem** escolhido pelo usuário: **Lembrete**, **Cobrança**,
+   **Promoção** ou **Manual/personalizada**. Os três primeiros usam templates
+   editáveis nos Ajustes; o manual é texto digitado por ele, podendo partir da
+   mensagem gerada ou em branco, com variáveis inseríveis por toque
+   (`{cliente}`, `{objeto}`, `{parcela}`, `{valor}`, `{vencimento}`, `{saldo}`,
+   `{pix}`, `{credor}`, `{responsavel}`, `{oferta}`, `{validade}`) e prévia
+   final antes de copiar/abrir o WhatsApp.
+2. **Promoção** tem campos editáveis de oferta e validade; sem preencher, o
+   texto fala só em novidades/condições, sem desconto inventado.
+3. **Pix copia e cola** válido no padrão EMV/BR Code (valor exato, chave dos
+   Ajustes, nome do responsável, cidade configurável com padrão Manaus,
+   `txid` sem dados sensíveis e CRC16 correto) e **QR Code do mesmo payload
+   gerado localmente** pela biblioteca leve `qrcode-generator` — chave e valor
+   nunca vão para serviço externo de QR. Em lembrete/cobrança o Pix entra
+   automaticamente; em promoção/manual, só se ele marcar incluir e informar
+   o valor.
+4. Botões: **Copiar mensagem completa** (já inclui o Pix copia e cola),
+   **Copiar Pix copia e cola**, **Baixar QR Code** (SVG), **Abrir WhatsApp**
+   com a mensagem e **Marcar como lembrado**.
+
+Sem chave Pix/nome/cidade completos, a mensagem ainda é gerada sem QR, com
+aviso para preencher os Ajustes. **Nada é enviado automaticamente** e a
+confirmação do Pix continua manual, ao registrar o pagamento.
+
+O registro do follow-up guarda data/hora, fila, **tipo de mensagem**, cliente,
+carnê/parcela, valor e canal pretendido. A fila mostra **“já lembrado hoje”**
+e registrar de novo no mesmo dia é bloqueado (`409`), com opção de desfazer o
+registro. Com o teste/plano expirado (modo leitura), **gerar e copiar continua
+liberado**, mas registrar/desfazer é mutação e responde `402`, como as demais
+escritas. API: `GET /api/followups`, `POST /api/followups/generate`,
+`POST /api/followups` e `DELETE /api/followups/:id`, sempre isolada por conta
+e igual no servidor local, na Netlify Function, no Postgres e no arquivo.
+
+### Como Deulen ativa um cliente pagante (1 minuto)
+
+Pré-requisito único: definir `ADMIN_ACTIVATION_SECRET` nas variáveis de
+ambiente da Netlify com um segredo longo e aleatório gerado por Deulen
+(ex.: gerenciador de senhas). Esse segredo **nunca** vai para o GitHub, para
+este README nem para o chat. Sem ele configurado, o endpoint responde `503`
+e ninguém ativa.
+
+Depois de confirmar o pagamento do cliente (Pix/WhatsApp), ativar com uma
+requisição (trocar e-mail/plano; o segredo vem da variável de ambiente da
+máquina de Deulen, sem colar o valor em lugar público):
+
+```bash
+curl -X POST https://prestanista.netlify.app/api/admin/activate \
+  -H "Content-Type: application/json" \
+  -H "x-admin-secret: $ADMIN_ACTIVATION_SECRET" \
+  -d '{"email":"cliente@email.com","plan":"mensal"}'
+```
+
+`plan` aceita `mensal` ou `anual`. A resposta mostra o novo vencimento;
+avisar o cliente no WhatsApp. Renovar é repetir o mesmo comando — os dias
+somam ao vencimento atual. Segredo errado responde `401`, e-mail
+desconhecido `404`, plano inválido `400`.
 
 ## Rodar local
 
@@ -104,7 +206,7 @@ localmente com Node 24). A única dependência é o driver oficial `pg`.
 cd app-publico
 npm ci             # instala o pg pelo lockfile
 npm start          # http://localhost:3000 (JSON local em ./data)
-npm test           # 38 arquivo + 15 Postgres (fake) + 19 Netlify (fake)
+npm test           # 38 arquivo + 15 Postgres (fake) + 25 Netlify (fake) + 38 assinatura
 ```
 
 Variáveis de ambiente:
@@ -114,6 +216,7 @@ Variáveis de ambiente:
 | `DATABASE_URL` | **Só nas variáveis da Netlify** | Connection string do Neon. Obrigatória em produção. Nunca no GitHub/chat |
 | `NODE_ENV` | Netlify | `production` (cookie `Secure`) |
 | `TRUST_PROXY` | Netlify | `1` (limite de tentativas enxerga o IP real) |
+| `ADMIN_ACTIVATION_SECRET` | **Só nas variáveis da Netlify** | Segredo longo/aleatório para ativar plano de cliente pagante via `POST /api/admin/activate`. Nunca no GitHub/chat |
 | `PORT`, `DATA_DIR` | Só local | Servidor local/testes. **Não definir na Netlify** |
 
 ## Estrutura no repositório (arquivos achatados + pasta da Function)
@@ -159,15 +262,19 @@ idem `netlify.toml` na raiz. Conferir a lista final antes de commitar.
    - `DATABASE_URL` = connection string copiada do Neon (só aqui)
    - `NODE_ENV=production`
    - `TRUST_PROXY=1`
+   - `ADMIN_ACTIVATION_SECRET` = segredo longo/aleatório gerado por Deulen
+     (só aqui; é o que libera ativar plano de cliente pagante)
    - Não definir `PORT` nem `DATA_DIR`.
 5. Aguardar o deploy e abrir o domínio `https://....netlify.app` gerado.
    A primeira abertura pode demorar alguns segundos (Function fria + Neon
    acordando) — isso é o plano gratuito, não erro.
 6. Verificar `https://....netlify.app/api/health`: precisa responder
    `ok: true` com `database: { mode: "postgres", status: "ok" }`.
-7. Criar a conta de teste do Deulen, cadastrar cliente e venda, registrar
-   pagamento, conferir o “resta”, fechar e reabrir o app (login de novo) e
-   confirmar que os dados continuam lá — essa é a prova do Neon. Se possível,
+7. Criar a conta de teste do Deulen (nasce com 7 dias grátis), cadastrar
+   cliente e venda, registrar pagamento, conferir o “resta”, fechar e reabrir
+   o app (login de novo) e confirmar que os dados continuam lá — essa é a
+   prova do Neon. Testar também uma ativação admin de mentira na própria
+   conta de teste e conferir o vencimento na tela Planos. Se possível,
    repetir após um novo deploy.
 8. Só depois mandar o link para prestamistas testarem, avisando da possível
    demora da primeira abertura e para guardarem a senha.

@@ -13,7 +13,7 @@
 
 [functions]
   node_bundler = "esbuild"
-  external_node_modules = ["pg"]
+  external_node_modules = ["pg", "qrcode-generator"]
 
 # API: preserva o caminho público /api/... para a Function.
 [[redirects]]
