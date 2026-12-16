@@ -1,5 +1,7 @@
 'use strict';
-/* Prestanista — versão pública com login. Node >=18, zero dependências. */
+/* Prestanista — versão pública com login. Node >=18.
+   Persistência: Postgres (Neon) quando DATABASE_URL está definida;
+   arquivo JSON local apenas para desenvolvimento/testes sem DATABASE_URL. */
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,6 +13,7 @@ const PUBLIC_DIR = fs.existsSync(path.join(ROOT, 'public', 'index.html')) ? path
 const PORT = (() => { const p = Number(process.env.PORT || 3000); return Number.isInteger(p) && p > 0 && p < 65536 ? p : 3000; })();
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const DATA_FILE = process.env.DATA_FILE || path.join(DATA_DIR, 'db.json');
+const DATABASE_URL = String(process.env.DATABASE_URL || '').trim();
 const SESSION_DAYS = 30;
 const TZ = 'America/Boa_Vista';
 const FREQUENCIES = ['semanal', 'quinzenal', 'mensal'];
@@ -18,36 +21,213 @@ const METHODS = ['Pix', 'Dinheiro', 'Cartão', 'Transferência'];
 const DEFAULT_MESSAGE = 'Olá, {cliente}! Passando para lembrar da parcela {parcela} do {objeto}, no valor de {valor}, com vencimento em {vencimento}. Saldo restante: {saldo}. Chave Pix: {pix}. Obrigado!';
 
 const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [] });
-let db = loadDb();
-let writeQueue = Promise.resolve();
+function normalizeDb(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato de banco inválido');
+  const loaded = emptyDb();
+  for (const k of Object.keys(loaded)) if (Array.isArray(parsed[k])) loaded[k] = parsed[k];
+  return loaded;
+}
+const dbHasData = (value) => Object.values(value).some((arr) => Array.isArray(arr) && arr.length > 0);
 
-function loadDb() {
+// ---------- persistência em arquivo (desenvolvimento/testes) ----------
+function readFileDbIfExists() {
   let raw;
-  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); } catch { return emptyDb(); }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato inválido');
-    const loaded = emptyDb();
-    for (const k of Object.keys(loaded)) if (Array.isArray(parsed[k])) loaded[k] = parsed[k];
-    return loaded;
-  } catch (e) {
+  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); }
+  catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  return normalizeDb(JSON.parse(raw));
+}
+function loadFileDb() {
+  try { return readFileDbIfExists() || emptyDb(); }
+  catch (e) {
     const backup = DATA_FILE + '.corrompido-' + Date.now();
     try { fs.renameSync(DATA_FILE, backup); } catch {}
-    console.error(`[erro] banco ilegível (${e.message}). Cópia preservada em ${backup}; começando vazio.`);
+    console.error(`[erro] banco local ilegível (${e.message}). Cópia preservada em ${backup}; começando vazio.`);
     return emptyDb();
   }
 }
+async function writeFileDb(snapshot) {
+  await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
+  const tmp = DATA_FILE + '.tmp-' + crypto.randomBytes(4).toString('hex');
+  const handle = await fs.promises.open(tmp, 'w');
+  try { await handle.writeFile(JSON.stringify(snapshot, null, 2), 'utf8'); await handle.sync(); }
+  finally { await handle.close(); }
+  try { await fs.promises.copyFile(DATA_FILE, DATA_FILE + '.bak'); } catch {}
+  await fs.promises.rename(tmp, DATA_FILE);
+}
+function createFileStorage() {
+  return {
+    mode: 'file',
+    async load() { return { db: loadFileDb(), imported: false, version: null }; },
+    async save(snapshot) { await writeFileDb(snapshot); },
+    async health() { return true; },
+    async close() {},
+    get version() { return null; },
+  };
+}
+
+// ---------- persistência Postgres/Neon (produção Render) ----------
+// Desenho: uma única linha de estado JSONB (prestanista_state id=1).
+// O app já trabalha com o banco inteiro em memória e é de instância única
+// (Render Free = 1 instância); a fila de escrita serializa gravações e a
+// coluna version impede sobrescrever um estado mais novo (conflito = erro,
+// nunca sobrescrita silenciosa). Isso mantém contas/sessões/clientes/vendas/
+// pagamentos/ajustes sobrevivendo a restart, redeploy e hibernação do Render,
+// sem o disco efêmero do plano gratuito.
+function normalizeDatabaseUrl(rawUrl) {
+  const url = new URL(rawUrl);
+  let enableChannelBinding = false;
+  const channelBinding = url.searchParams.get('channel_binding');
+  if (channelBinding) {
+    // node-postgres não lê channel_binding da URL; a opção equivalente é
+    // enableChannelBinding no Pool. Remover da string evita opção desconhecida.
+    enableChannelBinding = channelBinding === 'require';
+    url.searchParams.delete('channel_binding');
+  }
+  if (/(^|\.)neon\.tech$/i.test(url.hostname)) {
+    const sslmode = url.searchParams.get('sslmode');
+    if (!sslmode || ['prefer', 'require', 'verify-ca'].includes(sslmode)) {
+      // Neon exige TLS e recomenda verify-full (certificado + hostname).
+      // Nunca desligamos a verificação por padrão.
+      url.searchParams.set('sslmode', 'verify-full');
+    }
+  }
+  return { connectionString: url.toString(), enableChannelBinding };
+}
+function createPostgresPool(rawUrl = DATABASE_URL) {
+  const { Pool } = require('pg');
+  const { connectionString, enableChannelBinding } = normalizeDatabaseUrl(rawUrl);
+  const pool = new Pool({
+    connectionString,
+    enableChannelBinding,
+    max: 3,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000,
+  });
+  pool.on('error', (e) => console.error('[erro] pool Postgres:', safeErrorMessage(e)));
+  return pool;
+}
+function createPostgresStorage(pool, { importFileDb = null } = {}) {
+  let version = null;
+  return {
+    mode: 'postgres',
+    get version() { return version; },
+    async load() {
+      await pool.query(`CREATE TABLE IF NOT EXISTS prestanista_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data JSONB NOT NULL,
+        version BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query('SELECT data, version FROM prestanista_state WHERE id = 1 FOR UPDATE');
+        if (found.rows.length > 0) {
+          version = Number(found.rows[0].version);
+          const loaded = normalizeDb(found.rows[0].data);
+          await client.query('COMMIT');
+          return { db: loaded, imported: false, version };
+        }
+        // Banco vazio: importa o db.json local uma única vez, se existir.
+        // Se a tabela já tem dados, nunca sobrescreve (ramo acima).
+        let initial = emptyDb();
+        let imported = false;
+        if (importFileDb) {
+          const fromFile = await importFileDb();
+          if (fromFile) { initial = normalizeDb(fromFile); imported = dbHasData(initial); }
+        }
+        const inserted = await client.query(
+          'INSERT INTO prestanista_state (id, data, version) VALUES (1, $1::jsonb, 1) RETURNING version',
+          [JSON.stringify(initial)],
+        );
+        version = Number(inserted.rows[0].version);
+        await client.query('COMMIT');
+        return { db: initial, imported, version };
+      } catch (e) {
+        try { await client.query('ROLLBACK'); } catch {}
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+    async save(snapshot) {
+      if (version == null) throw new Error('banco Postgres ainda não foi carregado');
+      const updated = await pool.query(
+        `UPDATE prestanista_state
+            SET data = $1::jsonb, version = version + 1, updated_at = now()
+          WHERE id = 1 AND version = $2
+          RETURNING version`,
+        [JSON.stringify(snapshot), version],
+      );
+      if (updated.rows.length === 0) {
+        throw new Error('conflito de versão no banco: o estado foi alterado por outra instância; reinicie o serviço para recarregar sem sobrescrever dados');
+      }
+      version = Number(updated.rows[0].version);
+    },
+    async health() {
+      await pool.query('SELECT 1');
+      return true;
+    },
+    async close() { await pool.end(); },
+  };
+}
+
+function safeErrorMessage(e) {
+  let message = String((e && e.message) || e || 'erro desconhecido');
+  if (DATABASE_URL) message = message.split(DATABASE_URL).join('[DATABASE_URL]');
+  try {
+    const password = DATABASE_URL ? new URL(DATABASE_URL).password : '';
+    if (password) message = message.split(decodeURIComponent(password)).join('[senha]');
+  } catch {}
+  return message.slice(0, 300);
+}
+
+let db = emptyDb();
+let storage = null;
+let storageReady = false;
+let storageError = null;
+let writeQueue = Promise.resolve();
+let initPromise = null;
+
+async function initStorage({ pool = null } = {}) {
+  if (storageReady) return { mode: storage.mode, version: storage.version };
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    try {
+      storage = (pool || DATABASE_URL)
+        ? createPostgresStorage(pool || createPostgresPool(), { importFileDb: async () => readFileDbIfExists() })
+        : createFileStorage();
+      const loaded = await storage.load();
+      db = loaded.db;
+      storageReady = true;
+      storageError = null;
+      return { mode: storage.mode, version: storage.version, imported: loaded.imported };
+    } catch (e) {
+      // Falha de banco NÃO cai para JSON silenciosamente: o app fica
+      // indisponível (health 503) até o Postgres responder.
+      storageReady = false;
+      storageError = e;
+      const failedStorage = storage;
+      storage = null;
+      if (failedStorage) { try { await failedStorage.close(); } catch {} }
+      throw e;
+    } finally {
+      initPromise = null;
+    }
+  })();
+  return initPromise;
+}
 function saveDb() {
-  const snapshot = JSON.stringify(db, null, 2);
-  writeQueue = writeQueue.then(async () => {
-    await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
-    const tmp = DATA_FILE + '.tmp-' + crypto.randomBytes(4).toString('hex');
-    const handle = await fs.promises.open(tmp, 'w');
-    try { await handle.writeFile(snapshot, 'utf8'); await handle.sync(); } finally { await handle.close(); }
-    try { await fs.promises.copyFile(DATA_FILE, DATA_FILE + '.bak'); } catch {}
-    await fs.promises.rename(tmp, DATA_FILE);
-  }).catch((e) => console.error('[erro] salvar banco:', e.message));
-  return writeQueue;
+  if (!storageReady || !storage) return Promise.reject(new Error('banco de dados ainda não está pronto'));
+  const snapshot = structuredClone(db);
+  const task = writeQueue.then(async () => {
+    await storage.save(snapshot);
+    storageError = null;
+  });
+  // A fila continua mesmo se uma gravação falhar; o erro vai para quem chamou
+  // e para o /api/health, e a próxima gravação leva o estado completo atual.
+  writeQueue = task.catch((e) => { storageError = e; });
+  return task;
 }
 
 // ---------- utilidades ----------
@@ -205,7 +385,20 @@ async function api(req, res, url) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'Dados inválidos.');
   }
 
-  if (p === '/api/health' && method === 'GET') return sendJson(res, 200, { ok: true, app: 'Prestanista', today: todayTZ() });
+  if (p === '/api/health' && method === 'GET') {
+    const mode = storage ? storage.mode : (DATABASE_URL ? 'postgres' : 'file');
+    if (!storageReady) {
+      return sendJson(res, 503, { ok: false, app: 'Prestanista', today: todayTZ(), database: { mode, status: storageError ? 'error' : 'starting' } });
+    }
+    try {
+      await storage.health();
+      if (storageError) throw storageError;
+    } catch {
+      return sendJson(res, 503, { ok: false, app: 'Prestanista', today: todayTZ(), database: { mode, status: 'error' } });
+    }
+    return sendJson(res, 200, { ok: true, app: 'Prestanista', today: todayTZ(), database: { mode, status: 'ok' } });
+  }
+  if (!storageReady) return fail(res, 503, 'Banco de dados indisponível no momento. Tente novamente em instantes.');
 
   if (p === '/api/auth/register' && method === 'POST') {
     if (rateLimited('reg:' + clientIp(req), 10, 3600e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
@@ -433,6 +626,12 @@ const server = http.createServer(async (req, res) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { res.writeHead(400); return res.end('Requisição inválida'); }
   try {
+    if (!storageReady && url.pathname !== '/api/health') {
+      // Só aceita tráfego depois de carregar o estado do banco.
+      if (url.pathname.startsWith('/api/')) return fail(res, 503, 'Banco de dados indisponível no momento. Tente novamente em instantes.');
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
+      return res.end('Prestanista iniciando. Tente novamente em instantes.');
+    }
     if (url.pathname.startsWith('/api/')) await api(req, res, url);
     else if (req.method === 'GET') serveStatic(req, res, url);
     else { res.writeHead(405); res.end('Método não permitido'); }
@@ -443,6 +642,16 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log(`Prestanista rodando em http://localhost:${PORT} (dados em ${DATA_FILE})`));
+  server.listen(PORT, () => console.log(`Prestanista escutando na porta ${PORT}; carregando banco (${DATABASE_URL ? 'Postgres/Neon' : 'arquivo JSON local'})...`));
+  const start = () => initStorage()
+    .then(({ mode, imported }) => console.log(`Prestanista pronto em http://localhost:${PORT} (banco: ${mode}${imported ? ', db.json local importado uma vez' : ''})`))
+    .catch((e) => {
+      console.error('[erro] banco indisponível, tentando de novo em 15s:', safeErrorMessage(e));
+      setTimeout(start, 15000);
+    });
+  start();
 }
-module.exports = { server, todayTZ, dueDate, buildInstallments, moneyToCents };
+module.exports = {
+  server, todayTZ, dueDate, buildInstallments, moneyToCents,
+  emptyDb, normalizeDb, normalizeDatabaseUrl, createPostgresStorage, createFileStorage, initStorage,
+};
