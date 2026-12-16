@@ -65,14 +65,14 @@ function createFileStorage() {
   };
 }
 
-// ---------- persistência Postgres/Neon (produção Render) ----------
+// ---------- persistência Postgres/Neon (produção Netlify/Render) ----------
 // Desenho: uma única linha de estado JSONB (prestanista_state id=1).
 // O app já trabalha com o banco inteiro em memória e é de instância única
-// (Render Free = 1 instância); a fila de escrita serializa gravações e a
+// (instância única / invocações serializadas); a fila de escrita serializa gravações e a
 // coluna version impede sobrescrever um estado mais novo (conflito = erro,
 // nunca sobrescrita silenciosa). Isso mantém contas/sessões/clientes/vendas/
-// pagamentos/ajustes sobrevivendo a restart, redeploy e hibernação do Render,
-// sem o disco efêmero do plano gratuito.
+// pagamentos/ajustes sobrevivendo a restart, redeploy e hibernação,
+// sem depender de disco local, que na Netlify nem existe.
 function normalizeDatabaseUrl(rawUrl) {
   const url = new URL(rawUrl);
   let enableChannelBinding = false;
@@ -93,15 +93,16 @@ function normalizeDatabaseUrl(rawUrl) {
   }
   return { connectionString: url.toString(), enableChannelBinding };
 }
-function createPostgresPool(rawUrl = DATABASE_URL) {
+function createPostgresPool(rawUrl = DATABASE_URL, options = {}) {
   const { Pool } = require('pg');
   const { connectionString, enableChannelBinding } = normalizeDatabaseUrl(rawUrl);
   const pool = new Pool({
     connectionString,
     enableChannelBinding,
-    max: 3,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 15000,
+    max: options.max || 3,
+    idleTimeoutMillis: options.idleTimeoutMillis || 30000,
+    connectionTimeoutMillis: options.connectionTimeoutMillis || 15000,
+    allowExitOnIdle: Boolean(options.allowExitOnIdle),
   });
   pool.on('error', (e) => console.error('[erro] pool Postgres:', safeErrorMessage(e)));
   return pool;
@@ -160,7 +161,9 @@ function createPostgresStorage(pool, { importFileDb = null } = {}) {
         [JSON.stringify(snapshot), version],
       );
       if (updated.rows.length === 0) {
-        throw new Error('conflito de versão no banco: o estado foi alterado por outra instância; reinicie o serviço para recarregar sem sobrescrever dados');
+        const conflict = new Error('conflito de versão no banco: o estado foi alterado por outra invocação; recarregue e tente de novo sem sobrescrever dados');
+        conflict.code = 'PRESTANISTA_VERSION_CONFLICT';
+        throw conflict;
       }
       version = Number(updated.rows[0].version);
     },
@@ -189,13 +192,13 @@ let storageError = null;
 let writeQueue = Promise.resolve();
 let initPromise = null;
 
-async function initStorage({ pool = null } = {}) {
+async function initStorage({ pool = null, databaseUrl = DATABASE_URL } = {}) {
   if (storageReady) return { mode: storage.mode, version: storage.version };
   if (initPromise) return initPromise;
   initPromise = (async () => {
     try {
-      storage = (pool || DATABASE_URL)
-        ? createPostgresStorage(pool || createPostgresPool(), { importFileDb: async () => readFileDbIfExists() })
+      storage = (pool || databaseUrl)
+        ? createPostgresStorage(pool || createPostgresPool(databaseUrl), { importFileDb: async () => readFileDbIfExists() })
         : createFileStorage();
       const loaded = await storage.load();
       db = loaded.db;
@@ -315,8 +318,10 @@ function rateLimited(key, limit, windowMs) {
   if (buckets.size > 5000) for (const [k, v] of buckets) if (!v.length || t - v[v.length - 1] > 3600e3) buckets.delete(k);
   return arr.length > limit;
 }
-const clientIp = (req) => (process.env.TRUST_PROXY === '1'
-  ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || 'local';
+const clientIp = (req) => String(req.headers['x-nf-client-connection-ip'] || '').trim()
+  || (process.env.TRUST_PROXY === '1'
+    ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '')
+  || (req.socket && req.socket.remoteAddress) || 'local';
 
 // ---------- HTTP ----------
 function sendJson(res, status, obj, extraHeaders = {}) {
@@ -355,7 +360,7 @@ function startSession(res, user) {
   const token = crypto.randomBytes(32).toString('hex');
   db.sessions = db.sessions.filter((s) => s.expiresAt > Date.now());
   db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: Date.now(), expiresAt: Date.now() + SESSION_DAYS * 86400e3 });
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  const secure = (process.env.NODE_ENV === 'production' || process.env.NETLIFY === 'true') ? '; Secure' : '';
   return `prestanista_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${secure}`;
 }
 function csvEscape(v) { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
@@ -598,6 +603,145 @@ async function api(req, res, url) {
   return fail(res, 404, 'Rota não encontrada.');
 }
 
+
+// ---------- entrada serverless (Netlify Functions) ----------
+// A mesma função api() acima atende o servidor local e a Netlify: nada de
+// regra de negócio duplicada. Como o estado vive em variáveis do módulo,
+// cada invocação serverless (1) entra numa fila local para não intercalar
+// com outra invocação quente, (2) recarrega o estado do Neon, (3) executa a
+// rota e (4) grava com a versão otimista. Se outra invocação gravou antes
+// (conflito de versão), a requisição é reexecutada sobre o estado novo —
+// a gravação é atômica e nenhuma resposta foi enviada ainda nesse ponto,
+// então não há duplicação nem sobrescrita.
+const { EventEmitter } = require('node:events');
+let serverlessQueue = Promise.resolve();
+let serverlessPool = null;
+let serverlessPoolUrl = '';
+function resetRuntimeState() {
+  db = emptyDb();
+  storage = null;
+  storageReady = false;
+  storageError = null;
+  writeQueue = Promise.resolve();
+  initPromise = null;
+}
+function captureResponse() {
+  const chunks = [];
+  const res = {
+    statusCode: 200,
+    headers: {},
+    headersSent: false,
+    ended: false,
+    setHeader(name, value) { this.headers[name] = value; },
+    writeHead(status, headers = {}) {
+      this.statusCode = status;
+      this.headersSent = true;
+      for (const [name, value] of Object.entries(headers)) this.headers[name] = value;
+      return this;
+    },
+    end(chunk) {
+      if (chunk != null) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      this.ended = true;
+    },
+    result() {
+      const headers = {};
+      const multiValueHeaders = {};
+      for (const [name, value] of Object.entries(this.headers)) {
+        if (name.toLowerCase() === 'set-cookie') {
+          multiValueHeaders['Set-Cookie'] = Array.isArray(value) ? value.map(String) : [String(value)];
+        } else {
+          headers[name] = Array.isArray(value) ? value.join(', ') : String(value);
+        }
+      }
+      return { statusCode: this.statusCode, headers, multiValueHeaders, body: Buffer.concat(chunks).toString('utf8') };
+    },
+  };
+  return res;
+}
+function fakeRequest({ method, headers, body, ip }) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.headers = headers;
+  req.socket = { remoteAddress: ip || 'serverless' };
+  req.destroy = () => {};
+  req.sendBody = () => {
+    const buf = body == null || body === '' ? null
+      : Buffer.isBuffer(body) ? body
+      : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+    if (buf && buf.length) req.emit('data', buf);
+    req.emit('end');
+  };
+  return req;
+}
+async function runServerlessOnce({ method, path: reqPath, query, headers, body, ip, pool, databaseUrl }) {
+  const isHealth = reqPath === '/api/health';
+  if (!pool && !databaseUrl) {
+    // Na Netlify não existe disco: sem DATABASE_URL é erro de configuração,
+    // nunca queda silenciosa para arquivo local.
+    const payload = isHealth
+      ? { ok: false, app: 'Prestanista', today: todayTZ(), database: { mode: 'postgres', status: 'error' }, error: 'DATABASE_URL não configurada na Netlify.' }
+      : { ok: false, error: 'Banco de dados não configurado (DATABASE_URL ausente na Netlify).' };
+    return { statusCode: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' }, multiValueHeaders: {}, body: JSON.stringify(payload) };
+  }
+  let poolToUse = pool;
+  if (!poolToUse) {
+    if (!serverlessPool || serverlessPoolUrl !== databaseUrl) {
+      if (serverlessPool) { try { await serverlessPool.end(); } catch {} }
+      // Serverless: 1 conexão, ociosa fecha rápido e não segura o processo.
+      serverlessPool = createPostgresPool(databaseUrl, { max: 1, idleTimeoutMillis: 10000, allowExitOnIdle: true });
+      serverlessPoolUrl = databaseUrl;
+    }
+    poolToUse = serverlessPool;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    resetRuntimeState();
+    try {
+      await initStorage({ pool: poolToUse, databaseUrl });
+    } catch (e) {
+      console.error('[erro] banco indisponível (serverless):', safeErrorMessage(e));
+      const payload = isHealth
+        ? { ok: false, app: 'Prestanista', today: todayTZ(), database: { mode: 'postgres', status: 'error' } }
+        : { ok: false, error: 'Banco de dados indisponível no momento. Tente novamente em instantes.' };
+      return { statusCode: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' }, multiValueHeaders: {}, body: JSON.stringify(payload) };
+    }
+    const url = new URL(reqPath + (query ? (query.startsWith('?') ? query : '?' + query) : ''), 'http://localhost');
+    const req = fakeRequest({ method, headers, body, ip });
+    const res = captureResponse();
+    try {
+      const pending = api(req, res, url);
+      process.nextTick(() => req.sendBody());
+      await pending;
+      await writeQueue;
+      return res.result();
+    } catch (e) {
+      if (e && e.code === 'PRESTANISTA_VERSION_CONFLICT' && !res.ended && attempt < 2) continue;
+      if (e && e.code === 'PRESTANISTA_VERSION_CONFLICT') {
+        return { statusCode: 409, headers: { 'Content-Type': 'application/json; charset=utf-8' }, multiValueHeaders: {}, body: JSON.stringify({ ok: false, error: 'Outra gravação aconteceu ao mesmo tempo. Tente novamente.' }) };
+      }
+      console.error('[erro] serverless:', safeErrorMessage(e));
+      if (res.ended) return res.result();
+      return { statusCode: 500, headers: { 'Content-Type': 'application/json; charset=utf-8' }, multiValueHeaders: {}, body: JSON.stringify({ ok: false, error: 'Erro interno. Tente novamente.' }) };
+    }
+  }
+  return { statusCode: 409, headers: { 'Content-Type': 'application/json; charset=utf-8' }, multiValueHeaders: {}, body: JSON.stringify({ ok: false, error: 'Outra gravação aconteceu ao mesmo tempo. Tente novamente.' }) };
+}
+function handleApiRequest(input = {}) {
+  const normalized = {
+    method: String(input.method || 'GET').toUpperCase(),
+    path: String(input.path || '/api/health'),
+    query: input.query || '',
+    headers: Object.fromEntries(Object.entries(input.headers || {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v)])),
+    body: input.body,
+    ip: input.ip,
+    pool: input.pool || null,
+    databaseUrl: input.databaseUrl != null ? String(input.databaseUrl).trim() : DATABASE_URL,
+  };
+  const run = () => runServerlessOnce(normalized);
+  const result = serverlessQueue.then(run, run);
+  serverlessQueue = result.catch(() => {});
+  return result;
+}
+
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
 function serveStatic(req, res, url) {
   let pathname = decodeURIComponent(url.pathname);
@@ -654,4 +798,5 @@ if (require.main === module) {
 module.exports = {
   server, todayTZ, dueDate, buildInstallments, moneyToCents,
   emptyDb, normalizeDb, normalizeDatabaseUrl, createPostgresStorage, createFileStorage, initStorage,
+  createPostgresPool, handleApiRequest,
 };

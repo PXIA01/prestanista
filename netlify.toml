@@ -1,0 +1,38 @@
+# Prestanista na Netlify (plano gratuito, sem cartão).
+# O repositório tem os arquivos achatados na raiz; o build copia SOMENTE os
+# 4 estáticos públicos para dist/ — server.js, package.json etc. nunca são
+# publicados como arquivo estático. A API roda em Netlify Functions e os
+# dados ficam no Postgres do Neon (DATABASE_URL nas variáveis da Netlify).
+[build]
+  command = "mkdir -p dist && (cp index.html app.js styles.css manifest.webmanifest dist/ 2>/dev/null || cp public/index.html public/app.js public/styles.css public/manifest.webmanifest dist/)"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["pg"]
+
+# API: preserva o caminho público /api/... para a Function.
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
+# SPA fallback: qualquer outra rota abre o app (inclusive /server.js, que
+# assim nunca é servido como arquivo).
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "same-origin"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'"
