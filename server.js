@@ -1,0 +1,448 @@
+'use strict';
+/* Prestanista — versão pública com login. Node >=18, zero dependências. */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { URL } = require('node:url');
+
+const ROOT = __dirname;
+const PUBLIC_DIR = fs.existsSync(path.join(ROOT, 'public', 'index.html')) ? path.join(ROOT, 'public') : ROOT; // aceita upload achatado na raiz (GitHub web)
+const PORT = (() => { const p = Number(process.env.PORT || 3000); return Number.isInteger(p) && p > 0 && p < 65536 ? p : 3000; })();
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
+const DATA_FILE = process.env.DATA_FILE || path.join(DATA_DIR, 'db.json');
+const SESSION_DAYS = 30;
+const TZ = 'America/Boa_Vista';
+const FREQUENCIES = ['semanal', 'quinzenal', 'mensal'];
+const METHODS = ['Pix', 'Dinheiro', 'Cartão', 'Transferência'];
+const DEFAULT_MESSAGE = 'Olá, {cliente}! Passando para lembrar da parcela {parcela} do {objeto}, no valor de {valor}, com vencimento em {vencimento}. Saldo restante: {saldo}. Chave Pix: {pix}. Obrigado!';
+
+const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [] });
+let db = loadDb();
+let writeQueue = Promise.resolve();
+
+function loadDb() {
+  let raw;
+  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); } catch { return emptyDb(); }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato inválido');
+    const loaded = emptyDb();
+    for (const k of Object.keys(loaded)) if (Array.isArray(parsed[k])) loaded[k] = parsed[k];
+    return loaded;
+  } catch (e) {
+    const backup = DATA_FILE + '.corrompido-' + Date.now();
+    try { fs.renameSync(DATA_FILE, backup); } catch {}
+    console.error(`[erro] banco ilegível (${e.message}). Cópia preservada em ${backup}; começando vazio.`);
+    return emptyDb();
+  }
+}
+function saveDb() {
+  const snapshot = JSON.stringify(db, null, 2);
+  writeQueue = writeQueue.then(async () => {
+    await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
+    const tmp = DATA_FILE + '.tmp-' + crypto.randomBytes(4).toString('hex');
+    const handle = await fs.promises.open(tmp, 'w');
+    try { await handle.writeFile(snapshot, 'utf8'); await handle.sync(); } finally { await handle.close(); }
+    try { await fs.promises.copyFile(DATA_FILE, DATA_FILE + '.bak'); } catch {}
+    await fs.promises.rename(tmp, DATA_FILE);
+  }).catch((e) => console.error('[erro] salvar banco:', e.message));
+  return writeQueue;
+}
+
+// ---------- utilidades ----------
+const id = () => crypto.randomUUID();
+const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+function safeEqual(a, b) { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); }
+function hashPassword(password, salt) { return crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex'); }
+const str = (v, max = 200) => String(v == null ? '' : v).trim().slice(0, max);
+const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v);
+function todayTZ(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+}
+function parseDate(v) {
+  const s = str(v, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(s + 'T12:00:00Z');
+  return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s ? null : s;
+}
+function addDays(dateStr, days) {
+  const d = new Date(dateStr + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function addMonths(dateStr, months) {
+  const [y, m, day] = dateStr.split('-').map(Number);
+  const target = new Date(Date.UTC(y, m - 1 + months, 1, 12));
+  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(day, last));
+  return target.toISOString().slice(0, 10);
+}
+function dueDate(first, frequency, index) {
+  if (frequency === 'semanal') return addDays(first, index * 7);
+  if (frequency === 'quinzenal') return addDays(first, index * 15);
+  return addMonths(first, index);
+}
+function moneyToCents(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v * 100);
+  let s = str(v, 30).replace(/[R$\s]/g, '');
+  if (!s) return NaN;
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.round(n * 100) : NaN;
+}
+const centsInput = (v) => Number.isInteger(v) ? v : moneyToCents(v);
+function buildInstallments(financedCents, count, installmentCents, firstDue, frequency) {
+  const base = installmentCents || Math.floor(financedCents / count);
+  const list = [];
+  for (let i = 0; i < count; i++) {
+    const amountCents = i === count - 1 ? financedCents - base * (count - 1) : base;
+    if (amountCents <= 0) return null;
+    list.push({ n: i + 1, dueDate: dueDate(firstDue, frequency, i), amountCents });
+  }
+  return list;
+}
+function enrichSale(sale, today = todayTZ()) {
+  const payments = db.payments.filter((p) => p.saleId === sale.id && p.userId === sale.userId && !p.voided)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt);
+  const paidCents = payments.reduce((s, p) => s + p.amountCents, 0);
+  const remainingCents = Math.max(0, sale.totalCents - sale.downPaymentCents - paidCents);
+  let pool = paidCents;
+  const installments = sale.installments.map((inst) => {
+    const paid = Math.min(inst.amountCents, Math.max(0, pool));
+    pool -= paid;
+    const rest = inst.amountCents - paid;
+    const status = rest === 0 ? 'paga' : (inst.dueDate < today ? 'atrasada' : (paid > 0 ? 'parcial' : 'pendente'));
+    return { ...inst, paidCents: paid, remainingCents: rest, status };
+  });
+  const overdueCents = installments.filter((i) => i.status === 'atrasada').reduce((s, i) => s + i.remainingCents, 0);
+  const status = remainingCents === 0 ? 'quitado' : (overdueCents > 0 ? 'atrasado' : 'em dia');
+  const next = installments.find((i) => i.remainingCents > 0) || null;
+  return { ...sale, payments, paidCents, remainingCents, overdueCents, status, installments, nextInstallment: next };
+}
+function publicUser(u) {
+  return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: u.settings, createdAt: u.createdAt };
+}
+function defaultSettings(businessName, ownerName) {
+  return { businessName, ownerName, whatsapp: '', pixKey: '', messageTemplate: DEFAULT_MESSAGE };
+}
+
+// rate limit simples (auth)
+const buckets = new Map();
+function rateLimited(key, limit, windowMs) {
+  const t = Date.now();
+  const arr = (buckets.get(key) || []).filter((x) => t - x < windowMs);
+  arr.push(t); buckets.set(key, arr);
+  if (buckets.size > 5000) for (const [k, v] of buckets) if (!v.length || t - v[v.length - 1] > 3600e3) buckets.delete(k);
+  return arr.length > limit;
+}
+const clientIp = (req) => (process.env.TRUST_PROXY === '1'
+  ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || 'local';
+
+// ---------- HTTP ----------
+function sendJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), ...extraHeaders });
+  res.end(body);
+}
+const fail = (res, status, message) => sendJson(res, status, { ok: false, error: message });
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > 128 * 1024) { reject(new Error('too-large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('bad-json')); }
+    });
+    req.on('error', reject);
+  });
+}
+function cookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('='); if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function sessionUser(req) {
+  const token = cookies(req).prestanista_session;
+  if (!token) return null;
+  const hash = sha256(token);
+  const session = db.sessions.find((s) => safeEqual(s.tokenHash, hash));
+  if (!session || session.expiresAt <= Date.now()) return null;
+  return db.users.find((u) => u.id === session.userId) || null;
+}
+function startSession(res, user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.sessions = db.sessions.filter((s) => s.expiresAt > Date.now());
+  db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: Date.now(), expiresAt: Date.now() + SESSION_DAYS * 86400e3 });
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  return `prestanista_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${secure}`;
+}
+function csvEscape(v) { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+function sendCsv(res, filename, rows) {
+  const body = '\uFEFF' + rows.map((r) => r.map(csvEscape).join(';')).join('\r\n');
+  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${filename}"` });
+  res.end(body);
+}
+const brl = (cents) => (cents / 100).toFixed(2).replace('.', ',');
+
+function validateClient(body) {
+  const c = {
+    name: str(body.name, 120), whatsapp: str(body.whatsapp, 30), address: str(body.address, 160),
+    number: str(body.number, 20), neighborhood: str(body.neighborhood, 80), reference: str(body.reference, 160),
+    workplace: str(body.workplace, 120), note: str(body.note, 500),
+  };
+  if (c.name.length < 2) return { error: 'Informe o nome do cliente.' };
+  return { value: c };
+}
+
+async function api(req, res, url) {
+  const method = req.method;
+  const p = url.pathname;
+  let body = {};
+  if (['POST', 'PUT', 'PATCH'].includes(method)) {
+    try { body = await readBody(req); } catch (e) { return fail(res, e.message === 'too-large' ? 413 : 400, 'Dados inválidos ou grandes demais.'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'Dados inválidos.');
+  }
+
+  if (p === '/api/health' && method === 'GET') return sendJson(res, 200, { ok: true, app: 'Prestanista', today: todayTZ() });
+
+  if (p === '/api/auth/register' && method === 'POST') {
+    if (rateLimited('reg:' + clientIp(req), 10, 3600e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
+    const businessName = str(body.businessName, 120), ownerName = str(body.ownerName, 120);
+    const email = str(body.email, 160).toLowerCase(), password = String(body.password || '');
+    if (businessName.length < 2) return fail(res, 400, 'Informe o nome do crediário ou negócio.');
+    if (ownerName.length < 2) return fail(res, 400, 'Informe o nome do responsável.');
+    if (!isEmail(email)) return fail(res, 400, 'Informe um e-mail válido.');
+    if (password.length < 8) return fail(res, 400, 'A senha precisa ter pelo menos 8 caracteres.');
+    if (db.users.some((u) => u.email === email)) return fail(res, 409, 'Já existe uma conta com esse e-mail. Faça login.');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const user = { id: id(), businessName, ownerName, email, salt, passHash: hashPassword(password, salt), createdAt: Date.now(), settings: defaultSettings(businessName, ownerName) };
+    db.users.push(user);
+    const cookie = startSession(res, user);
+    await saveDb();
+    return sendJson(res, 201, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
+  }
+  if (p === '/api/auth/login' && method === 'POST') {
+    if (rateLimited('login:' + clientIp(req), 30, 900e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
+    const email = str(body.email, 160).toLowerCase(), password = String(body.password || '');
+    const user = db.users.find((u) => u.email === email);
+    if (!user || !safeEqual(user.passHash, hashPassword(password, user.salt))) return fail(res, 401, 'E-mail ou senha incorretos.');
+    const cookie = startSession(res, user);
+    await saveDb();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
+  }
+  if (p === '/api/auth/logout' && method === 'POST') {
+    const token = cookies(req).prestanista_session;
+    if (token) db.sessions = db.sessions.filter((s) => !safeEqual(s.tokenHash, sha256(token)));
+    await saveDb();
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'prestanista_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0' });
+  }
+
+  const user = sessionUser(req);
+  if (!user) return fail(res, 401, 'Faça login para continuar.');
+  const mine = (arr) => arr.filter((x) => x.userId === user.id);
+  const today = todayTZ();
+
+  if (p === '/api/me' && method === 'GET') return sendJson(res, 200, { ok: true, user: publicUser(user), today });
+  if (p === '/api/state' && method === 'GET') {
+    const clients = mine(db.clients).map((c) => {
+      const sales = mine(db.sales).filter((s) => s.clientId === c.id).map((s) => enrichSale(s, today));
+      return { ...c, debtCents: sales.reduce((sum, s) => sum + s.remainingCents, 0), overdueCents: sales.reduce((sum, s) => sum + s.overdueCents, 0), salesCount: sales.length };
+    });
+    const sales = mine(db.sales).map((s) => enrichSale(s, today));
+    const payments = mine(db.payments).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
+    return sendJson(res, 200, { ok: true, user: publicUser(user), today, clients, sales, payments });
+  }
+  if (p === '/api/settings' && method === 'PUT') {
+    user.settings = {
+      businessName: str(body.businessName, 120) || user.settings.businessName,
+      ownerName: str(body.ownerName, 120) || user.settings.ownerName,
+      whatsapp: str(body.whatsapp, 30), pixKey: str(body.pixKey, 160),
+      messageTemplate: str(body.messageTemplate, 600) || DEFAULT_MESSAGE,
+    };
+    user.businessName = user.settings.businessName; user.ownerName = user.settings.ownerName;
+    await saveDb();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+  }
+
+  if (p === '/api/clients' && method === 'POST') {
+    const v = validateClient(body); if (v.error) return fail(res, 400, v.error);
+    const client = { id: id(), userId: user.id, example: false, createdAt: Date.now(), ...v.value };
+    db.clients.push(client); await saveDb();
+    return sendJson(res, 201, { ok: true, client });
+  }
+  const clientMatch = p.match(/^\/api\/clients\/([^/]+)$/);
+  if (clientMatch && ['PUT', 'DELETE'].includes(method)) {
+    const client = db.clients.find((c) => c.id === clientMatch[1] && c.userId === user.id);
+    if (!client) return fail(res, 404, 'Cliente não encontrado.');
+    if (method === 'DELETE') {
+      if (db.sales.some((s) => s.clientId === client.id && s.userId === user.id)) return fail(res, 409, 'Este cliente tem carnês. Apague os carnês antes de apagar o cliente.');
+      db.clients = db.clients.filter((c) => c.id !== client.id); await saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    const v = validateClient(body); if (v.error) return fail(res, 400, v.error);
+    Object.assign(client, v.value); await saveDb();
+    return sendJson(res, 200, { ok: true, client });
+  }
+
+  if (p === '/api/sales' && method === 'POST') {
+    const client = db.clients.find((c) => c.id === body.clientId && c.userId === user.id);
+    if (!client) return fail(res, 400, 'Escolha um cliente válido.');
+    const item = str(body.item, 160);
+    const totalCents = centsInput(body.totalCents != null ? body.totalCents : body.total);
+    const downPaymentCents = body.downPaymentCents != null || body.downPayment ? centsInput(body.downPaymentCents != null ? body.downPaymentCents : body.downPayment) : 0;
+    const count = Number(body.installmentsCount);
+    const frequency = str(body.frequency, 20);
+    const firstDueDate = parseDate(body.firstDueDate);
+    const installmentCents = body.installmentCents != null || body.installment ? centsInput(body.installmentCents != null ? body.installmentCents : body.installment) : 0;
+    if (item.length < 2) return fail(res, 400, 'Informe o objeto vendido.');
+    if (!Number.isInteger(totalCents) || totalCents <= 0) return fail(res, 400, 'Informe o valor total da venda.');
+    if (!Number.isInteger(downPaymentCents) || downPaymentCents < 0 || downPaymentCents >= totalCents) return fail(res, 400, 'A entrada precisa ser menor que o valor total.');
+    if (!Number.isInteger(count) || count < 1 || count > 120) return fail(res, 400, 'Informe de 1 a 120 parcelas.');
+    if (!FREQUENCIES.includes(frequency)) return fail(res, 400, 'Escolha semanal, quinzenal ou mensal.');
+    if (!firstDueDate) return fail(res, 400, 'Informe a data da primeira parcela.');
+    if (installmentCents && (!Number.isInteger(installmentCents) || installmentCents <= 0)) return fail(res, 400, 'Valor da parcela inválido.');
+    const installments = buildInstallments(totalCents - downPaymentCents, count, installmentCents, firstDueDate, frequency);
+    if (!installments) return fail(res, 400, 'A parcela ajustada ficou grande demais para o saldo. Diminua o valor da parcela.');
+    const sale = { id: id(), userId: user.id, clientId: client.id, item, totalCents, downPaymentCents, frequency, firstDueDate, note: str(body.note, 500), example: false, createdAt: Date.now(), installments };
+    db.sales.push(sale); await saveDb();
+    return sendJson(res, 201, { ok: true, sale: enrichSale(sale, today) });
+  }
+  const saleMatch = p.match(/^\/api\/sales\/([^/]+)$/);
+  if (saleMatch && method === 'GET') {
+    const sale = db.sales.find((s) => s.id === saleMatch[1] && s.userId === user.id);
+    if (!sale) return fail(res, 404, 'Carnê não encontrado.');
+    return sendJson(res, 200, { ok: true, sale: enrichSale(sale, today) });
+  }
+  if (saleMatch && method === 'DELETE') {
+    const sale = db.sales.find((s) => s.id === saleMatch[1] && s.userId === user.id);
+    if (!sale) return fail(res, 404, 'Carnê não encontrado.');
+    db.sales = db.sales.filter((s) => s.id !== sale.id);
+    db.payments = db.payments.filter((pay) => pay.saleId !== sale.id);
+    await saveDb(); return sendJson(res, 200, { ok: true });
+  }
+  const payMatch = p.match(/^\/api\/sales\/([^/]+)\/payments$/);
+  if (payMatch && method === 'POST') {
+    const sale = db.sales.find((s) => s.id === payMatch[1] && s.userId === user.id);
+    if (!sale) return fail(res, 404, 'Carnê não encontrado.');
+    const enriched = enrichSale(sale, today);
+    const amountCents = centsInput(body.amountCents != null ? body.amountCents : body.amount);
+    const date = parseDate(body.date || today);
+    const payMethod = str(body.method, 30) || 'Pix';
+    if (!Number.isInteger(amountCents) || amountCents <= 0) return fail(res, 400, 'Informe o valor recebido.');
+    if (amountCents > enriched.remainingCents) return fail(res, 400, 'O pagamento é maior que o saldo restante do carnê.');
+    if (!date) return fail(res, 400, 'Data do pagamento inválida.');
+    if (!METHODS.includes(payMethod)) return fail(res, 400, 'Forma de pagamento inválida.');
+    const payment = { id: id(), userId: user.id, saleId: sale.id, amountCents, date, method: payMethod, note: str(body.note, 300), voided: false, createdAt: Date.now() };
+    db.payments.push(payment); await saveDb();
+    return sendJson(res, 201, { ok: true, payment, sale: enrichSale(sale, today) });
+  }
+  const voidMatch = p.match(/^\/api\/payments\/([^/]+)\/void$/);
+  if (voidMatch && method === 'POST') {
+    const payment = db.payments.find((pay) => pay.id === voidMatch[1] && pay.userId === user.id);
+    if (!payment) return fail(res, 404, 'Pagamento não encontrado.');
+    payment.voided = true; payment.voidedAt = Date.now(); await saveDb();
+    const sale = db.sales.find((s) => s.id === payment.saleId && s.userId === user.id);
+    return sendJson(res, 200, { ok: true, payment, sale: sale ? enrichSale(sale, today) : null });
+  }
+
+  if (p === '/api/examples' && method === 'POST') {
+    if (mine(db.clients).some((c) => c.example)) return fail(res, 409, 'Os dados de exemplo já estão carregados.');
+    const client = { id: id(), userId: user.id, example: true, createdAt: Date.now(), name: 'Maria Exemplo', whatsapp: '(92) 90000-0000', address: 'Rua de Exemplo', number: '100', neighborhood: 'Centro', reference: 'Perto da praça', workplace: '', note: 'Cliente de demonstração. Pode apagar.' };
+    db.clients.push(client);
+    const installments = buildInstallments(55000, 5, 11000, addMonths(today, -1), 'mensal');
+    const sale = { id: id(), userId: user.id, clientId: client.id, item: '1 espelho (exemplo)', totalCents: 55000, downPaymentCents: 0, frequency: 'mensal', firstDueDate: installments[0].dueDate, note: 'Exemplo parecido com o cartão de papel, sem dados reais.', example: true, createdAt: Date.now(), installments };
+    db.sales.push(sale);
+    db.payments.push({ id: id(), userId: user.id, saleId: sale.id, amountCents: 11000, date: installments[0].dueDate, method: 'Pix', note: 'Pagamento de exemplo', voided: false, createdAt: Date.now() });
+    await saveDb();
+    return sendJson(res, 201, { ok: true });
+  }
+  if (p === '/api/examples' && method === 'DELETE') {
+    const exampleSaleIds = new Set(mine(db.sales).filter((s) => s.example).map((s) => s.id));
+    db.payments = db.payments.filter((pay) => !(pay.userId === user.id && exampleSaleIds.has(pay.saleId)));
+    db.sales = db.sales.filter((s) => !(s.userId === user.id && s.example));
+    db.clients = db.clients.filter((c) => !(c.userId === user.id && c.example));
+    await saveDb(); return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/reports' && method === 'GET') {
+    const from = parseDate(url.searchParams.get('from') || '2000-01-01') || '2000-01-01';
+    const to = parseDate(url.searchParams.get('to') || '2999-12-31') || '2999-12-31';
+    const payments = mine(db.payments).filter((pay) => !pay.voided && pay.date >= from && pay.date <= to);
+    const sales = mine(db.sales).map((s) => enrichSale(s, today));
+    const byClient = mine(db.clients).map((c) => {
+      const cs = sales.filter((s) => s.clientId === c.id);
+      return { clientId: c.id, name: c.name, neighborhood: c.neighborhood, debtCents: cs.reduce((a, s) => a + s.remainingCents, 0), overdueCents: cs.reduce((a, s) => a + s.overdueCents, 0) };
+    }).filter((c) => c.debtCents > 0).sort((a, b) => b.overdueCents - a.overdueCents);
+    return sendJson(res, 200, { ok: true, from, to, receivedCents: payments.reduce((a, pay) => a + pay.amountCents, 0), paymentsCount: payments.length, receivableCents: sales.reduce((a, s) => a + s.remainingCents, 0), overdueCents: sales.reduce((a, s) => a + s.overdueCents, 0), byClient });
+  }
+  if (p.startsWith('/api/export/') && method === 'GET') {
+    const kind = p.split('/').pop().replace('.csv', '');
+    const clientsById = new Map(mine(db.clients).map((c) => [c.id, c]));
+    if (kind === 'clientes') {
+      const rows = [['Nome', 'WhatsApp', 'Endereço', 'Número', 'Bairro', 'Referência', 'Onde trabalha', 'Observação']];
+      for (const c of mine(db.clients)) rows.push([c.name, c.whatsapp, c.address, c.number, c.neighborhood, c.reference, c.workplace, c.note]);
+      return sendCsv(res, 'prestanista-clientes.csv', rows);
+    }
+    if (kind === 'carnes') {
+      const rows = [['Cliente', 'Objeto', 'Total', 'Entrada', 'Pago', 'Resta', 'Atrasado', 'Status', 'Frequência', 'Primeira parcela']];
+      for (const s of mine(db.sales).map((x) => enrichSale(x, today))) rows.push([clientsById.get(s.clientId)?.name || '', s.item, brl(s.totalCents), brl(s.downPaymentCents), brl(s.paidCents), brl(s.remainingCents), brl(s.overdueCents), s.status, s.frequency, s.firstDueDate]);
+      return sendCsv(res, 'prestanista-carnes.csv', rows);
+    }
+    if (kind === 'pagamentos') {
+      const salesById = new Map(mine(db.sales).map((s) => [s.id, s]));
+      const rows = [['Data', 'Cliente', 'Objeto', 'Valor', 'Forma', 'Observação', 'Estornado']];
+      for (const pay of mine(db.payments).sort((a, b) => a.date.localeCompare(b.date))) {
+        const s = salesById.get(pay.saleId);
+        rows.push([pay.date, s ? (clientsById.get(s.clientId)?.name || '') : '', s?.item || '', brl(pay.amountCents), pay.method, pay.note, pay.voided ? 'sim' : 'não']);
+      }
+      return sendCsv(res, 'prestanista-pagamentos.csv', rows);
+    }
+    return fail(res, 404, 'Exportação não encontrada.');
+  }
+
+  return fail(res, 404, 'Rota não encontrada.');
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
+function serveStatic(req, res, url) {
+  let pathname = decodeURIComponent(url.pathname);
+  if (pathname === '/') pathname = '/index.html';
+  const allowed = ['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest'];
+  if (!allowed.includes(pathname)) { res.writeHead(404); return res.end('Não encontrado'); }
+  const file = path.normalize(path.join(PUBLIC_DIR, pathname));
+  if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Proibido'); }
+  fs.readFile(file, (err, data) => {
+    if (err) { // SPA fallback
+      return fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (e2, html) => {
+        if (e2) { res.writeHead(404); return res.end('Não encontrado'); }
+        res.writeHead(200, { 'Content-Type': MIME['.html'] }); res.end(html);
+      });
+    }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': pathname === '/index.html' ? 'no-cache' : 'public, max-age=3600' });
+    res.end(data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'");
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { res.writeHead(400); return res.end('Requisição inválida'); }
+  try {
+    if (url.pathname.startsWith('/api/')) await api(req, res, url);
+    else if (req.method === 'GET') serveStatic(req, res, url);
+    else { res.writeHead(405); res.end('Método não permitido'); }
+  } catch (e) {
+    console.error('[erro]', e);
+    if (!res.headersSent) fail(res, 500, 'Erro interno. Tente novamente.');
+  }
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Prestanista rodando em http://localhost:${PORT} (dados em ${DATA_FILE})`));
+}
+module.exports = { server, todayTZ, dueDate, buildInstallments, moneyToCents };

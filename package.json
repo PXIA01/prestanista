@@ -1,0 +1,1 @@
+{"description":"Prestanista — carnê digital público com login para prestamistas que vendem no crediário","engines":{"node":">=18"},"main":"server.js","name":"prestanista","private":true,"scripts":{"start":"node server.js","test":"node test/run-tests.js"},"version":"1.0.0"}

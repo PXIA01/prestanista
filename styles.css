@@ -1,0 +1,35 @@
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7f4;color:#17251b;font-size:17px;line-height:1.45}
+a{color:#166534}button,input,select,textarea{font:inherit}
+.top{background:#14532d;color:#fff;padding:16px 18px calc(14px);position:sticky;top:0;z-index:5;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+.top h1{margin:0;font-size:28px;letter-spacing:.2px}.top p{margin:2px 0 0;opacity:.92;font-size:15px}
+.wrap{max-width:760px;margin:0 auto;padding:16px 14px 110px}
+.card{background:#fff;border:1px solid #dce6dc;border-radius:16px;padding:16px;margin:0 0 14px;box-shadow:0 1px 4px rgba(20,60,35,.06)}
+.card h2{margin:0 0 10px;font-size:21px}.card h3{margin:0 0 8px;font-size:18px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid .card{margin:0}
+.big{font-size:27px;font-weight:800}.muted{color:#5b6b5f}.small{font-size:14px}
+.label{font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:#46604d}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:52px;padding:12px 18px;border:0;border-radius:14px;background:#16a34a;color:#fff;font-weight:800;cursor:pointer;text-decoration:none;width:100%}
+.btn:active{transform:scale(.99)}.btn.secondary{background:#e7f2e9;color:#14532d}.btn.danger{background:#b91c1c}.btn.ghost{background:transparent;color:#14532d;border:2px solid #b9d2be}
+.btn.smallbtn{min-height:44px;width:auto;padding:8px 14px;font-size:15px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}
+label{display:block;font-weight:700;margin:12px 0 5px}
+input,select,textarea{width:100%;min-height:52px;padding:12px;border:2px solid #c8d8ca;border-radius:12px;background:#fff;color:#17251b}
+textarea{min-height:96px;resize:vertical}
+.badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:800;background:#e7f2e9;color:#14532d}
+.badge.atrasado,.badge.atrasada{background:#fee2e2;color:#991b1b}.badge.quitado,.badge.paga{background:#dcfce7;color:#166534}.badge.parcial{background:#fef3c7;color:#92400e}
+.progress{height:14px;background:#e5eee6;border-radius:999px;overflow:hidden;margin:10px 0}.progress>div{height:100%;background:#16a34a}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:9px 6px;border-bottom:1px solid #e3ece4;text-align:left;vertical-align:top}th{color:#46604d;font-size:13px;text-transform:uppercase}
+.nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #d7e4d8;display:grid;grid-template-columns:repeat(5,1fr);z-index:6;padding-bottom:env(safe-area-inset-bottom)}
+.nav button{border:0;background:none;padding:10px 2px 9px;font-size:13px;font-weight:700;color:#5b6b5f;cursor:pointer;min-height:62px}
+.nav button span{display:block;font-size:21px;line-height:1.1}.nav button.active{color:#14532d;background:#eef7ef}
+.auth{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:18px;background:linear-gradient(160deg,#14532d,#166534 55%,#22c55e)}
+.auth .card{width:100%;max-width:460px;margin:0}.auth h1{font-size:40px;margin:0;color:#14532d}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0}.tabs button{min-height:50px;border-radius:12px;border:2px solid #b9d2be;background:#fff;font-weight:800;color:#14532d;cursor:pointer}.tabs button.active{background:#14532d;color:#fff}
+.error{background:#fee2e2;color:#991b1b;border-radius:12px;padding:12px;font-weight:700;margin:12px 0}
+#toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%) translateY(20px);background:#17251b;color:#fff;padding:13px 18px;border-radius:14px;font-weight:700;opacity:0;pointer-events:none;transition:.25s;z-index:20;max-width:92vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%)}
+.item{border:1px solid #e0eae1;border-radius:14px;padding:13px;margin:10px 0;background:#fbfdfb}
+.item h3{margin:0 0 4px}.money{font-weight:800;white-space:nowrap}
+.search{margin-bottom:12px}.empty{text-align:center;padding:26px 12px;color:#5b6b5f}
+@media(min-width:700px){.grid{grid-template-columns:repeat(4,1fr)}.wrap{padding-top:22px}}
