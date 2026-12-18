@@ -10,12 +10,13 @@ e exportação CSV. Cada prestamista tem sua conta e só vê os próprios dados.
 Postgres Free** (sem cartão), com **7 dias grátis + planos mensal/anual** e **follow-up completo**,
 testado localmente com 162 testes automatizados (38 modo arquivo + 15 modo
 Postgres com fake + 25 da entrada Netlify Functions com fake + 38 de
-assinatura + 46 de follow-up/Pix/QR, sem credencial real). O repositório público `PXIA01/prestanista`
-já tem a adaptação Netlify commitada e o projeto Neon foi criado, mas
-**`prestanista.netlify.app` ainda não foi publicado** (respondia 404 em
-16/12/2026): falta colar a `DATABASE_URL` nas variáveis da Netlify, definir
-também `ADMIN_ACTIVATION_SECRET` e fazer o deploy guiado. Nada desta versão
-está no ar ainda.
+assinatura + 46 de follow-up/Pix/QR, sem credencial real) e **publicado e
+provado no ar** em https://prestanista.netlify.app (commit `7734724` em
+`PXIA01/prestanista`): `/api/health` com Postgres ok, conta de teste com
+7 dias até 23/12/2026, cliente/venda/pagamento parcial/follow-up com
+Pix+QR e persistência após relogar. A ativação manual do plano pago ainda
+não foi testada em produção. Esta atualização do README é local e entra no
+próximo commit, sem deploy só para texto.
 
 ## Arquitetura de hospedagem (decisão do Deulen: “Vamos a netlify”)
 
@@ -92,12 +93,13 @@ ser confirmado na tela de planos ao criar a conta, sem cadastrar cartão:
   parado. Não é o ~1 minuto do Render, mas avisar os testadores.
 - Sem recuperação de senha por e-mail ainda: quem esquecer a senha perde o
   acesso nesta versão. Avisar e guardar a senha.
-- **Assinatura manual, sem checkout automático:** 7 dias grátis a partir do
-  cadastro; depois **R$ 19,90/mês** (30 dias) ou **R$ 149,90/ano** (365 dias,
-  economia de R$ 88,90/ano). O cliente chama Deulen no WhatsApp
-  (92) 98600-1217 pelo botão da tela de Planos, paga por fora (Pix) e Deulen
-  ativa a conta pelo endpoint admin protegido (ver abaixo). Não há cobrança
-  automática nem renovação automática nesta versão.
+- **Checkout VIP InfinitePay:** 7 dias grátis a partir do cadastro; depois
+  **R$ 19,90/mês** (30 dias) ou **R$ 149,90/ano** (365 dias, economia de
+  R$ 88,90/ano). Na tela Planos, **Assinar** abre o checkout InfinitePay e o
+  pagamento confirmado ativa automaticamente (webhook + `payment_check`).
+  WhatsApp (92) 98600-1217 e ativação manual admin continuam como reserva.
+  Sem renovação automática escondida. **Ainda não provado em produção:**
+  falta deploy desta versão e uma compra real de teste aprovada por Deulen.
 - Backup: exportar CSV pelo app de tempos em tempos; o Neon Free não substitui
   backup próprio dos dados dos prestamistas.
 
@@ -114,7 +116,8 @@ ser confirmado na tela de planos ao criar a conta, sem cadastrar cartão:
   mexer em exemplos respondem `402 SUBSCRIPTION_EXPIRED`. **Nenhum dado é
   apagado** e os carnês não ficam presos.
 - Tela **Planos**: 7 dias grátis, Mensal **R$ 19,90**, Anual **R$ 149,90**
-  (R$ 12,49/mês, economia de R$ 88,90/ano) e botão de WhatsApp para
+  (R$ 12,49/mês, economia de R$ 88,90/ano), botões **Assinar mensal/anual**
+  abrindo o checkout InfinitePay e link de ajuda no WhatsApp
   (92) 98600-1217 já com e-mail da conta e plano escolhido na mensagem.
 - Ativar/renovar **soma dias a partir do maior entre hoje e o vencimento
   atual** (teste ou plano): ativar no meio do teste não perde os dias
@@ -173,7 +176,43 @@ escritas. API: `GET /api/followups`, `POST /api/followups/generate`,
 `POST /api/followups` e `DELETE /api/followups/:id`, sempre isolada por conta
 e igual no servidor local, na Netlify Function, no Postgres e no arquivo.
 
-### Como Deulen ativa um cliente pagante (1 minuto)
+### Checkout VIP InfinitePay (automático)
+
+Mesmo padrão provado no Detector de Golpes, sem chave de API no fluxo básico:
+
+1. Cliente logado toca **Assinar mensal — R$ 19,90** ou
+   **Assinar anual — R$ 149,90** (também com teste vencido/modo leitura).
+2. Servidor cria pedido próprio persistido (`order_nsu` único, conta, plano,
+   valor em centavos, status/datas) e pede o link em
+   `POST https://api.checkout.infinitepay.io/links` com
+   `handle` de `INFINITEPAY_HANDLE` (padrão `arantedev`), item/descrição do
+   plano, `webhook_url` `{PUBLIC_URL}/api/webhooks/infinitepay` e
+   `redirect_url` `{PUBLIC_URL}/pagamento/retorno?order_nsu=...`.
+3. Webhook **nunca ativa sozinho**: servidor confirma em
+   `POST /payment_check` com handle/order/transaction/slug e ativa somente
+   com `paid:true` **e valor exato** (1990 ou 14990 centavos). Webhook falso
+   ou valor errado não ativa. Retorno do navegador também confirma pelo
+   mesmo `payment_check`, autenticado e isolado por conta.
+4. Ativação soma 30/365 dias ao maior entre hoje e o vencimento atual, sem
+   perder teste/dias pagos. Pedido já pago é idempotente: webhook duplicado
+   ou webhook+retorno simultâneos ativam uma única vez.
+5. Estorno/chargeback revoga somente os dias daquele pedido, sem apagar
+   teste nem dias de outras ativações; estorno duplicado não subtrai de novo.
+6. API: `POST /api/checkout`, `POST /api/checkout/confirm`,
+   `GET /api/orders`, `POST /api/webhooks/infinitepay` (sem login, fora do
+   CSRF de cookie; demais mutações exigem JSON e Origin própria).
+
+Variáveis: `INFINITEPAY_HANDLE=arantedev` e
+`PUBLIC_URL=https://prestanista.netlify.app` na Netlify antes do deploy
+(os padrões no código já são esses; definir explicitamente evita surpresa).
+`INFINITEPAY_API_BASE` é **só para testes** (mock local). Nenhuma chave
+InfinitePay é necessária neste fluxo e nenhum segredo vai ao código/GitHub.
+
+**Prova pendente:** testes locais usam mock. Não declarar checkout
+funcionando em produção sem deploy + compra real de teste aprovada por
+Deulen, conferindo ativação automática e vencimento na conta.
+
+### Reserva manual: como Deulen ativa um cliente pagante (1 minuto)
 
 Pré-requisito único: definir `ADMIN_ACTIVATION_SECRET` nas variáveis de
 ambiente da Netlify com um segredo longo e aleatório gerado por Deulen
@@ -206,7 +245,7 @@ localmente com Node 24). A única dependência é o driver oficial `pg`.
 cd app-publico
 npm ci             # instala o pg pelo lockfile
 npm start          # http://localhost:3000 (JSON local em ./data)
-npm test           # 38 arquivo + 15 Postgres (fake) + 25 Netlify (fake) + 38 assinatura
+npm test           # arquivo + Postgres/Netlify (fake) + assinatura + follow-up + checkout InfinitePay (mock)
 ```
 
 Variáveis de ambiente:
@@ -216,7 +255,10 @@ Variáveis de ambiente:
 | `DATABASE_URL` | **Só nas variáveis da Netlify** | Connection string do Neon. Obrigatória em produção. Nunca no GitHub/chat |
 | `NODE_ENV` | Netlify | `production` (cookie `Secure`) |
 | `TRUST_PROXY` | Netlify | `1` (limite de tentativas enxerga o IP real) |
-| `ADMIN_ACTIVATION_SECRET` | **Só nas variáveis da Netlify** | Segredo longo/aleatório para ativar plano de cliente pagante via `POST /api/admin/activate`. Nunca no GitHub/chat |
+| `ADMIN_ACTIVATION_SECRET` | **Só nas variáveis da Netlify** | Segredo longo/aleatório para ativação manual reserva via `POST /api/admin/activate`. Nunca no GitHub/chat |
+| `INFINITEPAY_HANDLE` | Netlify | Handle público do checkout. Definir `arantedev` (também é o padrão no código) |
+| `PUBLIC_URL` | Netlify | `https://prestanista.netlify.app` (webhook/retorno do checkout; também é o padrão em produção) |
+| `INFINITEPAY_API_BASE` | **Só testes** | Mock local da API InfinitePay. **Não definir na Netlify** |
 | `PORT`, `DATA_DIR` | Só local | Servidor local/testes. **Não definir na Netlify** |
 
 ## Estrutura no repositório (arquivos achatados + pasta da Function)
@@ -231,7 +273,7 @@ netlify.toml                                           (build/redirects)
 netlify/functions/api.js                               (adaptador serverless)
 ```
 
-O `netlify.toml` faz o build copiar **somente os 4 estáticos** para `dist/`
+O `netlify.toml` faz o build copiar **somente os estáticos públicos** para `dist/`
 (publish), então `server.js`/`package.json` nunca são publicados como arquivo;
 `/api/*` é reescrito para a Function preservando o caminho, e qualquer outra
 rota cai no `index.html` (SPA). A Function importa `../../server` e a Netlify
@@ -263,7 +305,10 @@ idem `netlify.toml` na raiz. Conferir a lista final antes de commitar.
    - `NODE_ENV=production`
    - `TRUST_PROXY=1`
    - `ADMIN_ACTIVATION_SECRET` = segredo longo/aleatório gerado por Deulen
-     (só aqui; é o que libera ativar plano de cliente pagante)
+     (só aqui; reserva manual de ativação)
+   - `INFINITEPAY_HANDLE=arantedev`
+   - `PUBLIC_URL=https://prestanista.netlify.app`
+   - Não definir `INFINITEPAY_API_BASE` (só mock de teste)
    - Não definir `PORT` nem `DATA_DIR`.
 5. Aguardar o deploy e abrir o domínio `https://....netlify.app` gerado.
    A primeira abertura pode demorar alguns segundos (Function fria + Neon

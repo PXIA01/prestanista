@@ -8,9 +8,9 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "test": "node test/run-tests.js && node test/postgres-tests.js && node test/netlify-tests.js && node test/subscription-tests.js && node test/followup-tests.js"
+    "test": "node test/run-tests.js && node test/postgres-tests.js && node test/netlify-tests.js && node test/subscription-tests.js && node test/followup-tests.js && node test/checkout-tests.js"
   },
-  "version": "1.4.0",
+  "version": "1.5.0",
   "dependencies": {
     "pg": "8.23.1",
     "qrcode-generator": "1.4.4"

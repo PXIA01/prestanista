@@ -33,7 +33,7 @@ const FOLLOWUP_KINDS = ['lembrete', 'cobranca', 'promocao', 'manual'];
 const DEFAULT_FOLLOWUP_PROMO = 'Olá, {cliente}! Tudo bem? Aqui é {responsavel}, do {credor}. Passando para te contar uma novidade: {oferta}{validade}. Se quiser, me chama aqui que te explico direitinho, sem compromisso.';
 const OLD_CLIENT_DAYS = 60;
 
-const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [], followups: [] });
+const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [], followups: [], orders: [] });
 function normalizeDb(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato de banco inválido');
   const loaded = emptyDb();
@@ -317,10 +317,10 @@ function enrichSale(sale, today = todayTZ()) {
 }
 // ---------- assinatura: 7 dias grátis, depois mensal/anual ----------
 // Preços: teste gratuito de 7 dias corridos a partir do cadastro; depois
-// R$ 19,90/mês (30 dias) ou R$ 149,90/ano (365 dias). Não há checkout
-// automático nesta versão: o cliente chama Deulen no WhatsApp, paga por fora
-// e Deulen ativa pelo endpoint admin protegido por ADMIN_ACTIVATION_SECRET
-// (variável de ambiente da Netlify, nunca no código/repositório).
+// R$ 19,90/mês (30 dias) ou R$ 149,90/ano (365 dias). Checkout VIP
+// InfinitePay com ativação automática (webhook + payment_check, padrão
+// provado no Detector de Golpes); WhatsApp e endpoint admin protegido por
+// ADMIN_ACTIVATION_SECRET continuam como ajuda/reserva manual.
 // Ao expirar sem plano, a conta entra em modo leitura: login, consulta e
 // exportação CSV continuam; criações/edições/pagamentos são bloqueados.
 // Nenhum dado é apagado ao expirar.
@@ -370,7 +370,7 @@ function subscriptionStatus(user, now = Date.now()) {
     history: sub.history.map((h) => ({ ...h })),
   };
 }
-function activateSubscription(user, planId, now = Date.now()) {
+function activateSubscription(user, planId, now = Date.now(), source = 'admin', extra = {}) {
   const plan = PLANS[planId];
   if (!plan) return null;
   ensureSubscription(user, now);
@@ -390,10 +390,126 @@ function activateSubscription(user, planId, now = Date.now()) {
     activatedAt: new Date(now).toISOString(),
     previousEndsAt: previousEndsAt ? new Date(previousEndsAt).toISOString() : null,
     newEndsAt: new Date(newEndsAt).toISOString(),
-    source: 'admin',
+    source,
+    ...(extra.order_nsu ? { order_nsu: extra.order_nsu } : {}),
   });
   return subscriptionStatus(user, now);
 }
+// ---------- checkout VIP InfinitePay (ativação automática) ----------
+// Mesmo padrão provado no Detector de Golpes: servidor cria o link
+// (POST /links), webhook só avisa e o servidor confirma em
+// POST /payment_check; ativa SOMENTE com paid:true e valor exato do plano.
+// Sem chave de API no fluxo básico. Handle público via INFINITEPAY_HANDLE
+// (padrão arantedev); PUBLIC_URL padrão é o domínio publicado.
+const infinitePayHandle = () => str(process.env.INFINITEPAY_HANDLE || 'arantedev', 80) || 'arantedev';
+const infinitePayApiBase = () => String(process.env.INFINITEPAY_API_BASE || 'https://api.checkout.infinitepay.io').replace(/\/+$/, '');
+const publicBaseUrl = (req) => {
+  const configured = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  if (process.env.NETLIFY === 'true' || process.env.NODE_ENV === 'production') return 'https://prestanista.netlify.app';
+  const host = req && req.headers && req.headers.host;
+  return host ? `http://${host}` : 'https://prestanista.netlify.app';
+};
+async function infinitePay(pathname, payload) {
+  const res = await fetch(infinitePayApiBase() + pathname, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  return { status: res.status, ok: res.ok, data };
+}
+function publicOrder(order) {
+  return {
+    order_nsu: order.order_nsu, plan: order.plan, amountCents: order.amountCents,
+    status: order.status, createdAt: new Date(order.createdAt).toISOString(),
+    paidAt: order.paidAt ? new Date(order.paidAt).toISOString() : null,
+    refundedAt: order.refundedAt ? new Date(order.refundedAt).toISOString() : null,
+  };
+}
+const confirmInFlight = new Map();
+async function confirmOrder(order, opts = {}) {
+  // Webhook e retorno podem chegar juntos: uma confirmação por pedido.
+  // Na Netlify, invocações também são serializadas e a versão do Postgres
+  // impede sobrescrita; pedido já pago nunca ativa de novo.
+  if (confirmInFlight.has(order.order_nsu)) return confirmInFlight.get(order.order_nsu);
+  const promise = confirmOrderOnce(order, opts).finally(() => confirmInFlight.delete(order.order_nsu));
+  confirmInFlight.set(order.order_nsu, promise);
+  return promise;
+}
+async function confirmOrderOnce(order, { transaction_nsu, slug } = {}) {
+  if (order.status === 'paid') return { paid: true, already: true };
+  if (order.status === 'refunded') return { paid: false, refunded: true, reason: 'refunded' };
+  if (transaction_nsu) order.transaction_nsu = str(transaction_nsu, 160);
+  if (slug) order.slug = str(slug, 200);
+  if (!order.transaction_nsu || !order.slug) {
+    await saveDb();
+    return { paid: false, reason: 'missing_transaction' };
+  }
+  const plan = PLANS[order.plan];
+  if (!plan || order.amountCents !== plan.priceCents) return { paid: false, reason: 'invalid_order' };
+  const { ok, data } = await infinitePay('/payment_check', {
+    handle: infinitePayHandle(),
+    order_nsu: order.order_nsu,
+    transaction_nsu: order.transaction_nsu,
+    slug: order.slug,
+  });
+  const amount = Number(data.amount ?? data.paid_amount ?? 0);
+  const paidAmount = Number(data.paid_amount ?? data.amount ?? 0);
+  const confirmed = ok && data.success !== false && data.paid === true
+    && amount === plan.priceCents && paidAmount === plan.priceCents;
+  if (!confirmed) {
+    if (data.paid === false) order.status = 'payment_not_confirmed';
+    order.lastCheckAt = Date.now();
+    await saveDb();
+    return { paid: false, reason: 'not_paid', check: { paid: data.paid === true, amount, paidAmount } };
+  }
+  const user = db.users.find((u) => u.id === order.userId);
+  if (!user) return { paid: false, reason: 'user_not_found' };
+  ensureSubscription(user);
+  order.previousEndsAt = Math.max(user.subscription.trialEndsAt || 0, user.subscription.planEndsAt || 0) || null;
+  const subscription = activateSubscription(user, order.plan, Date.now(), 'infinitepay', { order_nsu: order.order_nsu });
+  order.status = 'paid';
+  order.paidAt = Date.now();
+  order.captureMethod = data.capture_method || null;
+  order.activatedEndsAt = Date.parse(subscription.planEndsAt);
+  await saveDb();
+  return { paid: true, already: false, subscription };
+}
+function refundOrder(order, now = Date.now()) {
+  if (order.status !== 'paid') return { refunded: false, already: order.status === 'refunded' };
+  const plan = PLANS[order.plan];
+  const user = db.users.find((u) => u.id === order.userId);
+  order.status = 'refunded';
+  order.refundedAt = now;
+  if (user && plan) {
+    ensureSubscription(user, now);
+    const sub = user.subscription;
+    // Revoga só os dias deste pedido, sem apagar teste nem dias de outras
+    // ativações/renovações: subtrai os dias do plano do vencimento atual,
+    // nunca abaixo do vencimento que existia antes desta compra.
+    const floor = order.previousEndsAt || sub.trialEndsAt || 0;
+    if (Number.isFinite(sub.planEndsAt)) {
+      sub.planEndsAt = Math.max(floor, sub.planEndsAt - plan.days * DAY_MS);
+      if (sub.planEndsAt <= Math.max(sub.trialEndsAt || 0, now)) {
+        // Sem plano futuro restante: volta a valer teste (se ainda houver)
+        // ou modo leitura; histórico preserva o que aconteceu.
+        if (sub.planEndsAt <= (sub.trialEndsAt || 0)) { sub.plan = null; sub.planStartedAt = null; sub.planEndsAt = null; }
+      }
+    }
+    sub.history.push({
+      plan: order.plan, priceCents: order.amountCents, source: 'infinitepay_refund',
+      order_nsu: order.order_nsu, activatedAt: new Date(now).toISOString(),
+      previousEndsAt: order.activatedEndsAt ? new Date(order.activatedEndsAt).toISOString() : null,
+      newEndsAt: sub.planEndsAt ? new Date(sub.planEndsAt).toISOString() : new Date(sub.trialEndsAt).toISOString(),
+    });
+  }
+  return { refunded: true, subscription: user ? subscriptionStatus(user, now) : null };
+}
+
 function publicUser(u) {
   return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: ensureSettings(u), createdAt: u.createdAt, subscription: subscriptionStatus(u) };
 }
@@ -763,6 +879,50 @@ async function api(req, res, url) {
   }
   if (!storageReady) return fail(res, 503, 'Banco de dados indisponível no momento. Tente novamente em instantes.');
 
+  // CSRF: mutações com cookie exigem JSON e Origin própria quando enviada.
+  // Webhook InfinitePay não usa cookie e fica fora; admin usa segredo próprio.
+  if (['POST', 'DELETE', 'PUT', 'PATCH'].includes(method)
+      && p !== '/api/webhooks/infinitepay' && p !== '/api/admin/activate') {
+    const contentType = String(req.headers['content-type'] || '');
+    if (method !== 'DELETE' && contentType && !contentType.includes('application/json')) {
+      return fail(res, 415, 'Formato não aceito.');
+    }
+    const origin = req.headers.origin;
+    if (origin) {
+      const allowed = new Set([`http://${req.headers.host}`, `https://${req.headers.host}`, publicBaseUrl(req)]);
+      if (!allowed.has(String(origin).replace(/\/+$/, ''))) return fail(res, 403, 'Origem não permitida.');
+    }
+  }
+
+  // Webhook InfinitePay (sem login): aviso nunca ativa sozinho; confirma
+  // em payment_check com paid:true e valor exato antes de ativar.
+  if (p === '/api/webhooks/infinitepay' && method === 'POST') {
+    if (rateLimited('webhook:' + clientIp(req), 120, 900e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
+    const order_nsu = str(body.order_nsu || body.orderNsu, 120);
+    const transaction_nsu = body.transaction_nsu || body.transactionNsu;
+    const slug = body.invoice_slug || body.slug;
+    const order = db.orders.find((o) => o.order_nsu === order_nsu);
+    if (!order) return sendJson(res, 400, { ok: false, error: 'pedido_desconhecido' });
+    const event = str(body.event || body.status || body.type, 60).toLowerCase();
+    if (['refunded', 'chargeback', 'refund'].includes(event)) {
+      const result = refundOrder(order);
+      await saveDb();
+      return sendJson(res, 200, { ok: true, paid: false, refunded: result.refunded || order.status === 'refunded' });
+    }
+    if (['canceled', 'cancelled', 'payment_failed'].includes(event) && order.status !== 'paid') {
+      order.status = 'canceled'; order.updatedAt = Date.now();
+      await saveDb();
+      return sendJson(res, 200, { ok: true, paid: false });
+    }
+    try {
+      const result = await confirmOrder(order, { transaction_nsu, slug });
+      return sendJson(res, 200, { ok: true, paid: result.paid, status: order.status });
+    } catch (e) {
+      console.error('[webhook] erro ao confirmar:', safeErrorMessage(e));
+      return sendJson(res, 400, { ok: false }); // InfinitePay reenvia em erro
+    }
+  }
+
   if (p === '/api/auth/register' && method === 'POST') {
     if (rateLimited('reg:' + clientIp(req), 10, 3600e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
     const businessName = str(body.businessName, 120), ownerName = str(body.ownerName, 120);
@@ -822,17 +982,85 @@ async function api(req, res, url) {
   if (ensureSubscription(user)) await saveDb();
   const subscription = subscriptionStatus(user);
   const followupGenerate = p === '/api/followups/generate' && method === 'POST';
-  if (subscription.status === 'expired' && method !== 'GET' && !followupGenerate) {
+  const checkoutRoute = (p === '/api/checkout' || p === '/api/checkout/confirm') && method === 'POST';
+  if (subscription.status === 'expired' && method !== 'GET' && !followupGenerate && !checkoutRoute) {
     return sendJson(res, 402, {
       ok: false,
       code: 'SUBSCRIPTION_EXPIRED',
-      error: 'Seu teste gratuito de 7 dias terminou. Seus dados estão salvos e você pode consultar e exportar; para voltar a cadastrar e registrar pagamentos, ative o plano mensal (R$ 19,90) ou anual (R$ 149,90) chamando no WhatsApp.',
+      error: 'Seu teste gratuito de 7 dias terminou. Seus dados estão salvos e você pode consultar e exportar; para voltar a cadastrar e registrar pagamentos, ative o plano mensal (R$ 19,90) ou anual (R$ 149,90) na tela Planos.',
       subscription,
     });
   }
   const mine = (arr) => arr.filter((x) => x.userId === user.id);
   const today = todayTZ();
   if (p === '/api/subscription' && method === 'GET') return sendJson(res, 200, { ok: true, subscription });
+
+  if (p === '/api/checkout' && method === 'POST') {
+    if (rateLimited('checkout:' + user.id, 10, 3600e3)) return fail(res, 429, 'Muitas tentativas de checkout. Aguarde um pouco.');
+    const plan = PLANS[str(body.plan, 20).toLowerCase()];
+    if (!plan) return fail(res, 400, 'Plano inválido. Use mensal ou anual.');
+    const base = publicBaseUrl(req);
+    const order = {
+      id: id(),
+      order_nsu: `PR-${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}`,
+      userId: user.id, plan: plan.id, amountCents: plan.priceCents,
+      status: 'pending', slug: null, transaction_nsu: null, checkoutUrl: null,
+      createdAt: Date.now(), updatedAt: Date.now(), paidAt: null, refundedAt: null,
+    };
+    db.orders.push(order);
+    await saveDb();
+    try {
+      const { ok, status, data } = await infinitePay('/links', {
+        handle: infinitePayHandle(),
+        items: [{ description: `Prestanista VIP ${plan.label.toLowerCase()} (${plan.days} dias)`, price: plan.priceCents, quantity: 1 }],
+        order_nsu: order.order_nsu,
+        redirect_url: `${base}/pagamento/retorno?order_nsu=${encodeURIComponent(order.order_nsu)}`,
+        webhook_url: `${base}/api/webhooks/infinitepay`,
+        customer: { name: user.ownerName, email: user.email },
+      });
+      const checkoutUrl = data.url || data.link || data.checkout_url || data.checkoutUrl;
+      let validUrl = false;
+      try { validUrl = /^https:$/.test(new URL(checkoutUrl).protocol); } catch {}
+      if (!ok || !validUrl) {
+        order.status = 'checkout_error'; order.updatedAt = Date.now();
+        await saveDb();
+        console.error('[checkout] InfinitePay respondeu', status, JSON.stringify(data).slice(0, 300));
+        return fail(res, 502, 'Não foi possível abrir o checkout agora. Tente de novo em instantes ou chame no WhatsApp.');
+      }
+      order.slug = data.slug || data.invoice_slug || order.slug;
+      order.checkoutUrl = checkoutUrl;
+      order.updatedAt = Date.now();
+      await saveDb();
+      return sendJson(res, 201, { ok: true, checkoutUrl, order: publicOrder(order) });
+    } catch (e) {
+      order.status = 'checkout_error'; order.updatedAt = Date.now();
+      await saveDb();
+      console.error('[checkout] erro:', safeErrorMessage(e));
+      return fail(res, 502, 'Não foi possível abrir o checkout agora. Tente de novo em instantes ou chame no WhatsApp.');
+    }
+  }
+  if (p === '/api/checkout/confirm' && method === 'POST') {
+    if (rateLimited('checkout-confirm:' + user.id, 60, 900e3)) return fail(res, 429, 'Muitas tentativas de confirmação. Aguarde um pouco.');
+    const order = db.orders.find((o) => o.order_nsu === str(body.order_nsu, 120) && o.userId === user.id);
+    if (!order) return fail(res, 404, 'Pedido não encontrado nesta conta.');
+    try {
+      const result = await confirmOrder(order, {
+        transaction_nsu: body.transaction_nsu || url.searchParams.get('transaction_nsu'),
+        slug: body.slug || body.invoice_slug || url.searchParams.get('slug') || url.searchParams.get('invoice_slug'),
+      });
+      return sendJson(res, 200, {
+        ok: true, paid: result.paid, already: Boolean(result.already),
+        order: publicOrder(order), subscription: subscriptionStatus(user), user: publicUser(user),
+      });
+    } catch (e) {
+      console.error('[confirm] erro:', safeErrorMessage(e));
+      return fail(res, 502, 'Não foi possível confirmar o pagamento agora. Se já pagou, aguarde um minuto e atualize.');
+    }
+  }
+  if (p === '/api/orders' && method === 'GET') {
+    const orders = mine(db.orders).sort((a, b) => b.createdAt - a.createdAt).slice(0, 20).map(publicOrder);
+    return sendJson(res, 200, { ok: true, orders });
+  }
 
   if (p === '/api/me' && method === 'GET') return sendJson(res, 200, { ok: true, user: publicUser(user), subscription, today });
   if (p === '/api/state' && method === 'GET') {
@@ -1206,7 +1434,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=u
 function serveStatic(req, res, url) {
   let pathname = decodeURIComponent(url.pathname);
   if (pathname === '/') pathname = '/index.html';
-  const allowed = ['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest'];
+  const allowed = ['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/og-image.png'];
   if (!allowed.includes(pathname)) { res.writeHead(404); return res.end('Não encontrado'); }
   const file = path.normalize(path.join(PUBLIC_DIR, pathname));
   if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Proibido'); }
@@ -1261,4 +1489,5 @@ module.exports = {
   createPostgresPool, handleApiRequest,
   TRIAL_DAYS, PLANS, newSubscription, ensureSubscription, subscriptionStatus, activateSubscription,
   FOLLOWUP_TYPES, FOLLOWUP_KINDS, followupTypeForDue, buildPixPayload, crc16Ccitt, pixQrSvg, normalizePixText,
+  infinitePayHandle, publicBaseUrl, publicOrder, confirmOrder, refundOrder,
 };

@@ -9,6 +9,7 @@ let followupSel = null; // {type, saleId, clientId, clientName}
 let followupPkg = null;
 let followupForm = { kind: '', manualText: '', offer: '', validUntil: '', includePix: false, customAmount: '' };
 let authMode = 'login';
+let checkoutState = { status: '', message: '', plan: '' };
 
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const brl = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -415,8 +416,10 @@ function viewPlanos() {
     : sub.status === 'trial' ? `Você está no <strong>teste gratuito</strong>: restam <strong>${sub.daysRemaining} dia(s)</strong>, uso completo até <strong>${fmtDateTime(sub.trialEndsAt)}</strong>.`
     : sub.status === 'active' ? `Seu plano <strong>${esc(sub.plan || '')}</strong> está ativo até <strong>${fmtDateTime(sub.currentEndsAt)}</strong> (${sub.daysRemaining} dia(s) restantes). Renovar antes soma os dias, você não perde nada.`
     : 'Seu <strong>teste gratuito terminou</strong>. Seus dados estão salvos em modo leitura (consultar e exportar). Ative um plano para voltar a cadastrar clientes, vendas e pagamentos.';
+  const checkoutMsg = checkoutState.message ? `<p class="card" style="border-color:${checkoutState.status === 'confirmed' ? '#86c79a' : checkoutState.status === 'error' ? '#fca5a5' : '#fcd34d'};background:${checkoutState.status === 'confirmed' ? '#f0fdf4' : checkoutState.status === 'error' ? '#fef2f2' : '#fffbeb'}"><strong>${esc(checkoutState.message)}</strong></p>` : '';
   return `<section class="card"><h2>Planos do Prestanista</h2>
     <p>${statusText}</p>
+    ${checkoutMsg}
     <p class="small muted">Conta: ${esc(state.user.email)} · Teste iniciado em ${sub ? fmtDateTime(sub.trialStartedAt) : '—'} · fim do teste: ${sub ? fmtDateTime(sub.trialEndsAt) : '—'}</p>
   </section>
   <section class="card"><h2>🎁 Teste gratuito</h2>
@@ -426,15 +429,18 @@ function viewPlanos() {
   <section class="card"><h2>Mensal</h2>
     <div class="big">R$ 19,90<span class="small muted">/mês</span></div>
     <p>30 dias de uso completo. Ideal para começar sem compromisso longo.</p>
-    <a class="btn" target="_blank" rel="noopener" href="${esc(planWaLink('Mensal', 'R$ 19,90/mês'))}">Ativar mensal no WhatsApp</a>
+    <button class="btn" type="button" data-checkout="mensal" ${checkoutState.status === 'loading' ? 'disabled' : ''}>${checkoutState.status === 'loading' && checkoutState.plan === 'mensal' ? 'Abrindo checkout…' : 'Assinar mensal — R$ 19,90'}</button>
+    <p class="small"><a target="_blank" rel="noopener" href="${esc(planWaLink('Mensal', 'R$ 19,90/mês'))}">Prefere ajuda? Chamar no WhatsApp</a></p>
   </section>
   <section class="card" style="border-color:#16a34a"><span class="badge">mais vantajoso</span><h2>Anual</h2>
     <div class="big">R$ 149,90<span class="small muted">/ano</span></div>
     <p>365 dias de uso completo: sai por <strong>R$ 12,49/mês</strong> e você economiza <strong>R$ 88,90</strong> no ano (12 × R$ 19,90 = R$ 238,80).</p>
-    <a class="btn" target="_blank" rel="noopener" href="${esc(planWaLink('Anual', 'R$ 149,90/ano'))}">Ativar anual no WhatsApp</a>
+    <button class="btn" type="button" data-checkout="anual" ${checkoutState.status === 'loading' ? 'disabled' : ''}>${checkoutState.status === 'loading' && checkoutState.plan === 'anual' ? 'Abrindo checkout…' : 'Assinar anual — R$ 149,90'}</button>
+    <p class="small"><a target="_blank" rel="noopener" href="${esc(planWaLink('Anual', 'R$ 149,90/ano'))}">Prefere ajuda? Chamar no WhatsApp</a></p>
   </section>
   <section class="card"><h2>Como ativa?</h2>
-    <p>Toque no plano, fale com o Deulen no WhatsApp <strong>(92) 98600-1217</strong> e combine o pagamento (Pix). Confirmado o pagamento, ele ativa sua conta e os dias somam ao que você ainda tiver de teste ou plano — nada se perde. Sem cobrança automática escondida.</p>
+    <p>Toque em <strong>Assinar</strong> para abrir o checkout seguro da <strong>InfinitePay</strong>. Pagamento confirmado ativa seu plano automaticamente nesta conta, e os dias somam ao que você ainda tiver de teste ou plano — nada se perde. Sem renovação automática escondida: venceu, você escolhe se renova.</p>
+    <p class="small muted">Algum problema no checkout? Chame o Deulen no WhatsApp <strong>(92) 98600-1217</strong> como reserva.</p>
     <p class="small muted">Mesmo sem plano ativo, seus dados nunca são apagados: você continua podendo entrar, consultar e exportar em CSV.</p>
   </section>`;
 }
@@ -459,6 +465,19 @@ async function refresh(msg) { await loadState(); render(); if (msg) toast(msg); 
 function bind() {
   app.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => { view = b.dataset.view; selectedSaleId = null; render(); });
   app.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => { view = b.dataset.go; selectedSaleId = null; render(); });
+  app.querySelectorAll('[data-checkout]').forEach((b) => b.onclick = async () => {
+    const plan = b.dataset.checkout;
+    checkoutState = { status: 'loading', message: 'Abrindo checkout seguro da InfinitePay…', plan };
+    render();
+    try {
+      const data = await api('/api/checkout', { method: 'POST', body: JSON.stringify({ plan }) });
+      if (!/^https:\/\//.test(data.checkoutUrl || '')) throw new Error('Checkout inválido. Tente de novo ou chame no WhatsApp.');
+      window.location.href = data.checkoutUrl;
+    } catch (e) {
+      checkoutState = { status: 'error', message: e.message, plan };
+      render(); toast(e.message);
+    }
+  });
   app.querySelectorAll('[data-open-sale]').forEach((b) => b.onclick = () => { selectedSaleId = b.dataset.openSale; render(); });
   app.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => { saleFilter = b.dataset.filter; render(); });
   app.querySelectorAll('[data-charge]').forEach((b) => b.onclick = () => { chargeTab = b.dataset.charge; render(); });
@@ -650,6 +669,50 @@ const v = (id) => document.getElementById(id).value.trim();
 const setV = (id, value) => { document.getElementById(id).value = value || ''; };
 function parseMoney(s) { if (!s) return 0; return Number(String(s).replace(/\./g, '').replace(',', '.')) || 0; }
 
+async function handleCheckoutReturn() {
+  if (!location.pathname.startsWith('/pagamento/retorno')) return false;
+  const params = new URLSearchParams(location.search);
+  const body = {
+    order_nsu: params.get('order_nsu'),
+    transaction_nsu: params.get('transaction_nsu'),
+    slug: params.get('slug') || params.get('invoice_slug'),
+  };
+  view = 'planos'; selectedSaleId = null;
+  if (!body.order_nsu) {
+    checkoutState = { status: 'checking', message: 'Retorno recebido. Se o pagamento foi confirmado, seu plano já estará ativo nesta conta.', plan: '' };
+    return true;
+  }
+  checkoutState = { status: 'checking', message: 'Conferindo seu pagamento na InfinitePay…', plan: '' };
+  render();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      const data = await api('/api/checkout/confirm', { method: 'POST', body: JSON.stringify(body) });
+      if (data.paid) {
+        checkoutState = { status: 'confirmed', message: 'Pagamento confirmado! Plano VIP ativado automaticamente. 🎉', plan: data.order.plan };
+        await loadState(); view = 'planos'; render();
+        history.replaceState({}, '', '/');
+        return true;
+      }
+    } catch (e) {
+      if (/não encontrado|Faça login/.test(e.message)) {
+        checkoutState = { status: 'error', message: 'Entre na mesma conta usada na compra para confirmar o pagamento.', plan: '' };
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (checkoutState.status === 'checking') {
+    checkoutState = { status: 'checking', message: 'Pagamento ainda não confirmado. Se você já pagou, aguarde um minuto e atualize: a confirmação automática também chega pelo servidor.', plan: '' };
+  }
+  await loadState().catch(() => {});
+  view = 'planos'; render();
+  history.replaceState({}, '', '/');
+  return true;
+}
+
 (async () => {
-  try { await loadState(); render(); } catch { renderAuth(); }
+  try {
+    await loadState();
+    if (!(await handleCheckoutReturn())) render();
+  } catch { renderAuth(); }
 })();
