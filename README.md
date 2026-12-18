@@ -368,3 +368,32 @@ idem `netlify.toml` na raiz. Conferir a lista final antes de commitar.
   exportar e gerar códigos de recuperação.
 - Testes: `test/essential-tests.js` (44) dentro do `npm test` completo.
   Nenhuma variável nova é obrigatória para este pacote.
+
+## Rota do dia por bairro (17/12/2026, local, aguardando deploy)
+
+Nova aba **Rota**: cobranças de hoje + atrasadas (opção incluir amanhã),
+agrupadas por bairro normalizado (caixa, acentos e espaços não duplicam
+grupo; sem bairro em grupo próprio, por último). Totais por bairro e
+gerais: clientes, carnês, valor a receber, atrasado, paradas feitas/
+restantes e recebido na rota hoje. Parcela parcial cobra só o saldo;
+atraso soma as parcelas vencidas; quitadas ficam fora.
+
+Cada parada mostra cliente, endereço/bairro/referência, objeto,
+parcela/vencimento, valor devido, dias de atraso e botões: **Mapa**
+(Google Maps com endereço/bairro/cidade configurável nos Ajustes,
+padrão Manaus), **WhatsApp**, **Follow-up** existente, **Carnê**,
+**Receber** rápido (reutiliza o registro de pagamento), e marcação
+**Visitado / Não estava / Prometeu pagar** com data prometida e
+observação, com desfazer — sem apagar a cobrança. Filtro por bairro,
+busca, reordenar bairros e paradas (↑/↓) com ordem persistida por
+conta/dia, e rota baixável em **texto/PDF** ou imprimível. Nada é
+enviado automaticamente; a rota exportada contém endereços/valores e
+deve ser compartilhada só com quem trabalha com o prestamista.
+
+Modo leitura expirado pode consultar, gerar/exportar a rota, abrir
+mapa/WhatsApp/follow-up, mas não marca visita, não reordena e não
+registra pagamento (`402`). API isolada por conta:
+`GET /api/route?includeTomorrow=1`, `POST /api/route/visits`,
+`DELETE /api/route/visits/:id`, `PUT /api/route/order`,
+`GET /api/route/export.txt|pdf`. Testes em `test/route-tests.js`.
+Nenhuma variável nova.

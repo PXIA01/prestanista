@@ -33,7 +33,8 @@ const FOLLOWUP_KINDS = ['lembrete', 'cobranca', 'promocao', 'manual'];
 const DEFAULT_FOLLOWUP_PROMO = 'Olá, {cliente}! Tudo bem? Aqui é {responsavel}, do {credor}. Passando para te contar uma novidade: {oferta}{validade}. Se quiser, me chama aqui que te explico direitinho, sem compromisso.';
 const OLD_CLIENT_DAYS = 60;
 
-const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [], followups: [], orders: [] });
+const emptyDb = () => ({ users: [], sessions: [], clients: [], sales: [], payments: [], followups: [], orders: [], routeVisits: [], routePlans: [] });
+const ROUTE_VISIT_STATUSES = ['visitado', 'nao_estava', 'prometeu'];
 function normalizeDb(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato de banco inválido');
   const loaded = emptyDb();
@@ -566,7 +567,7 @@ function buildReceipt(user, saleRaw, payment, today = todayTZ()) {
 }
 function defaultSettings(businessName, ownerName) {
   return {
-    businessName, ownerName, whatsapp: '', pixKey: '', pixCity: 'Manaus',
+    businessName, ownerName, whatsapp: '', pixKey: '', pixCity: 'Manaus', routeCity: 'Manaus',
     messageTemplate: DEFAULT_MESSAGE,
     followupLeadDays: 5,
     followupBeforeTemplate: DEFAULT_FOLLOWUP_BEFORE,
@@ -583,6 +584,7 @@ function ensureSettings(user) {
   if (![5, 1].includes(Number(user.settings.followupLeadDays))) user.settings.followupLeadDays = 5;
   else user.settings.followupLeadDays = Number(user.settings.followupLeadDays);
   if (!str(user.settings.pixCity, 60)) user.settings.pixCity = 'Manaus';
+  if (!str(user.settings.routeCity, 60)) user.settings.routeCity = user.settings.pixCity || 'Manaus';
   return user.settings;
 }
 
@@ -734,6 +736,121 @@ function followupQueues(user, today = todayTZ()) {
   queues.retorno = oldClients(user, today);
   return queues;
 }
+
+// ---------- rota do dia por bairro ----------
+// Cobranças de hoje + atrasadas (amanhã opcional), agrupadas por bairro
+// normalizado (caixa/acentos/espaços não duplicam grupo). Visitas e ordem
+// manual ficam persistidas por conta/dia; nada é enviado automaticamente.
+function normalizeNeighborhood(value) {
+  const cleaned = str(value, 80).replace(/\s+/g, ' ').trim();
+  const key = cleaned.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return { key: key || '__sem_bairro__', label: key ? cleaned : 'Sem bairro' };
+}
+function routePlanFor(userId, date) {
+  return db.routePlans.find((r) => r.userId === userId && r.date === date) || null;
+}
+function routeMapUrl(client, city) {
+  const parts = [client.address, client.number, client.neighborhood, city].map((x) => str(x, 160)).filter(Boolean);
+  if (!parts.length) return null;
+  return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(parts.join(', '));
+}
+function buildRoute(user, today = todayTZ(), includeTomorrow = false) {
+  ensureSettings(user);
+  const tomorrow = addDays(today, 1);
+  const clientsById = new Map(db.clients.filter((c) => c.userId === user.id).map((c) => [c.id, c]));
+  const plan = routePlanFor(user.id, today);
+  const neighborhoodOrder = plan && Array.isArray(plan.neighborhoodOrder) ? plan.neighborhoodOrder : [];
+  const stopOrder = plan && plan.stopOrder && typeof plan.stopOrder === 'object' ? plan.stopOrder : {};
+  const groupsByKey = new Map();
+  for (const raw of db.sales.filter((s) => s.userId === user.id)) {
+    const sale = enrichSale(raw, today);
+    if (sale.remainingCents <= 0 || !sale.nextInstallment) continue;
+    const due = sale.nextInstallment.dueDate;
+    const status = due < today ? 'atrasado' : due === today ? 'hoje' : (includeTomorrow && due === tomorrow ? 'amanha' : null);
+    if (!status) continue;
+    const client = clientsById.get(sale.clientId);
+    if (!client) continue;
+    const hood = normalizeNeighborhood(client.neighborhood);
+    const amountCents = status === 'atrasado' ? sale.overdueCents : sale.nextInstallment.remainingCents;
+    if (amountCents <= 0) continue;
+    const visit = db.routeVisits
+      .filter((v) => v.userId === user.id && v.saleId === sale.id && v.date === today)
+      .sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+    const stop = {
+      saleId: sale.id, clientId: client.id, clientName: client.name,
+      clientWhatsapp: client.whatsapp || '', address: client.address || '', number: client.number || '',
+      neighborhood: client.neighborhood || '', neighborhoodKey: hood.key, reference: client.reference || '',
+      item: sale.item, installmentN: sale.nextInstallment.n, installmentsCount: sale.installments.length,
+      dueDate: due, status, daysLate: status === 'atrasado' ? daysBetween(due, today) : 0,
+      amountCents, overdueCents: sale.overdueCents, remainingCents: sale.remainingCents,
+      mapUrl: routeMapUrl(client, user.settings.routeCity),
+      visit: visit ? { id: visit.id, status: visit.status, promiseDate: visit.promiseDate || null, note: visit.note || '', createdAt: visit.createdAt } : null,
+      done: Boolean(visit),
+    };
+    if (!groupsByKey.has(hood.key)) groupsByKey.set(hood.key, { key: hood.key, label: hood.label, stops: [] });
+    groupsByKey.get(hood.key).stops.push(stop);
+  }
+  const groups = [...groupsByKey.values()].map((g) => {
+    const manual = Array.isArray(stopOrder[g.key]) ? stopOrder[g.key] : [];
+    g.stops.sort((a, b) => {
+      const ai = manual.indexOf(a.saleId), bi = manual.indexOf(b.saleId);
+      if (ai >= 0 || bi >= 0) return (ai < 0 ? 9999 : ai) - (bi < 0 ? 9999 : bi);
+      return String(a.address).localeCompare(String(b.address), 'pt-BR')
+        || String(a.number).localeCompare(String(b.number), 'pt-BR', { numeric: true })
+        || a.clientName.localeCompare(b.clientName, 'pt-BR')
+        || a.dueDate.localeCompare(b.dueDate);
+    });
+    g.clients = new Set(g.stops.map((s) => s.clientId)).size;
+    g.sales = g.stops.length;
+    g.totalCents = g.stops.reduce((a, s) => a + s.amountCents, 0);
+    g.overdueCents = g.stops.reduce((a, s) => a + s.overdueCents, 0);
+    g.done = g.stops.filter((s) => s.done).length;
+    return g;
+  }).sort((a, b) => {
+    const ai = neighborhoodOrder.indexOf(a.key), bi = neighborhoodOrder.indexOf(b.key);
+    if (ai >= 0 || bi >= 0) return (ai < 0 ? 9999 : ai) - (bi < 0 ? 9999 : bi);
+    if (a.key === '__sem_bairro__') return 1;
+    if (b.key === '__sem_bairro__') return -1;
+    return b.totalCents - a.totalCents || a.label.localeCompare(b.label, 'pt-BR');
+  });
+  const stops = groups.flatMap((g) => g.stops);
+  const routeSaleIds = new Set(stops.map((s) => s.saleId));
+  const receivedTodayCents = db.payments
+    .filter((pay) => pay.userId === user.id && !pay.voided && pay.date === today && routeSaleIds.has(pay.saleId))
+    .reduce((a, pay) => a + pay.amountCents, 0);
+  return {
+    date: today, includeTomorrow: Boolean(includeTomorrow), city: user.settings.routeCity,
+    groups,
+    totals: {
+      clients: new Set(stops.map((s) => s.clientId)).size,
+      sales: stops.length,
+      totalCents: stops.reduce((a, s) => a + s.amountCents, 0),
+      overdueCents: stops.reduce((a, s) => a + s.overdueCents, 0),
+      done: stops.filter((s) => s.done).length,
+      remaining: stops.filter((s) => !s.done).length,
+      receivedTodayCents,
+    },
+    order: { neighborhoodOrder, stopOrder },
+  };
+}
+function routeText(user, route) {
+  const lines = [
+    `ROTA DO DIA — ${fmtDateBR(route.date)} — ${user.settings.businessName}`,
+    `${route.totals.sales} parada(s) · ${route.totals.clients} cliente(s) · a receber ${brlText(route.totals.totalCents)} · atrasado ${brlText(route.totals.overdueCents)}`,
+    '',
+  ];
+  for (const g of route.groups) {
+    lines.push(`${g.label.toUpperCase()} — ${g.sales} parada(s) · ${brlText(g.totalCents)}`);
+    g.stops.forEach((s, i) => {
+      const addr = [s.address, s.number].filter(Boolean).join(', ');
+      lines.push(`${i + 1}. ${s.clientName}${addr ? ' — ' + addr : ''} — ${s.item} — parcela ${s.installmentN}/${s.installmentsCount} — ${brlText(s.amountCents)} — vence ${fmtDateBR(s.dueDate)}${s.daysLate ? ` (${s.daysLate} dia(s) de atraso)` : ''}${s.visit ? ' [' + s.visit.status + (s.visit.promiseDate ? ' ' + fmtDateBR(s.visit.promiseDate) : '') + ']' : ''}`);
+    });
+    lines.push('');
+  }
+  lines.push('Gerado pelo Prestanista. Confira antes de sair; nenhum envio automático foi feito.');
+  return lines.join('\n');
+}
+
 function buildFollowupPackage(user, { type, saleId, clientId, messageKind, manualText, offer, validUntil, includePix, customAmountCents }, today = todayTZ()) {
   ensureSettings(user);
   const settings = user.settings;
@@ -1286,6 +1403,7 @@ async function api(req, res, url) {
       ownerName: str(body.ownerName, 120) || user.settings.ownerName,
       whatsapp: str(body.whatsapp, 30), pixKey: str(body.pixKey, 160),
       pixCity: str(body.pixCity, 60) || user.settings.pixCity || 'Manaus',
+      routeCity: str(body.routeCity, 60) || user.settings.routeCity || str(body.pixCity, 60) || 'Manaus',
       messageTemplate: str(body.messageTemplate, 600) || DEFAULT_MESSAGE,
       followupLeadDays: [5, 1].includes(Number(body.followupLeadDays)) ? Number(body.followupLeadDays) : user.settings.followupLeadDays,
       followupBeforeTemplate: str(body.followupBeforeTemplate, 800) || DEFAULT_FOLLOWUP_BEFORE,
@@ -1458,6 +1576,62 @@ async function api(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+
+  if (p === '/api/route' && method === 'GET') {
+    const includeTomorrow = ['1', 'true', 'sim'].includes(String(url.searchParams.get('includeTomorrow') || '').toLowerCase());
+    return sendJson(res, 200, { ok: true, route: buildRoute(user, today, includeTomorrow) });
+  }
+  if ((p === '/api/route/export.txt' || p === '/api/route/export.pdf') && method === 'GET') {
+    const includeTomorrow = ['1', 'true', 'sim'].includes(String(url.searchParams.get('includeTomorrow') || '').toLowerCase());
+    const route = buildRoute(user, today, includeTomorrow);
+    const text = routeText(user, route);
+    if (p.endsWith('.txt')) return sendDownload(res, 'prestanista-rota-do-dia.txt', 'text/plain; charset=utf-8', text);
+    const lines = text.split('\n').map((line) => String(line).slice(0, 118));
+    return sendDownload(res, 'prestanista-rota-do-dia.pdf', 'application/pdf', buildPdf(lines));
+  }
+  if (p === '/api/route/visits' && method === 'POST') {
+    const sale = db.sales.find((s) => s.id === str(body.saleId, 80) && s.userId === user.id);
+    if (!sale) return fail(res, 404, 'Carnê não encontrado nesta conta.');
+    const status = str(body.status, 20);
+    if (!ROUTE_VISIT_STATUSES.includes(status)) return fail(res, 400, 'Status de visita inválido.');
+    const promiseDate = status === 'prometeu' ? parseDate(body.promiseDate) : null;
+    if (status === 'prometeu' && (!promiseDate || promiseDate < today)) return fail(res, 400, 'Informe a data prometida (hoje ou depois).');
+    const visit = {
+      id: id(), userId: user.id, saleId: sale.id, clientId: sale.clientId, date: today,
+      status, promiseDate, note: str(body.note, 300), createdAt: Date.now(),
+    };
+    db.routeVisits.push(visit);
+    await saveDb();
+    return sendJson(res, 201, { ok: true, visit, route: buildRoute(user, today, body.includeTomorrow === true) });
+  }
+  const routeVisitMatch = p.match(/^\/api\/route\/visits\/([^/]+)$/);
+  if (routeVisitMatch && method === 'DELETE') {
+    const visit = db.routeVisits.find((v) => v.id === routeVisitMatch[1] && v.userId === user.id);
+    if (!visit) return fail(res, 404, 'Visita não encontrada.');
+    db.routeVisits = db.routeVisits.filter((v) => v.id !== visit.id);
+    await saveDb();
+    return sendJson(res, 200, { ok: true, route: buildRoute(user, today, url.searchParams.get('includeTomorrow') === '1') });
+  }
+  if (p === '/api/route/order' && method === 'PUT') {
+    const rawNeighborhoodOrder = Array.isArray(body.neighborhoodOrder) ? body.neighborhoodOrder : [];
+    const neighborhoodOrder = [...new Set(rawNeighborhoodOrder.map((x) => str(x, 100)).filter(Boolean))].slice(0, 200);
+    const stopOrder = {};
+    if (body.stopOrder && typeof body.stopOrder === 'object' && !Array.isArray(body.stopOrder)) {
+      for (const [key, value] of Object.entries(body.stopOrder).slice(0, 200)) {
+        if (!Array.isArray(value)) continue;
+        stopOrder[str(key, 100)] = [...new Set(value.map((x) => str(x, 80))
+          .filter((saleId) => db.sales.some((s) => s.id === saleId && s.userId === user.id)))].slice(0, 500);
+      }
+    }
+    let plan = routePlanFor(user.id, today);
+    if (!plan) { plan = { id: id(), userId: user.id, date: today, createdAt: Date.now() }; db.routePlans.push(plan); }
+    plan.neighborhoodOrder = neighborhoodOrder;
+    plan.stopOrder = stopOrder;
+    plan.updatedAt = Date.now();
+    await saveDb();
+    return sendJson(res, 200, { ok: true, route: buildRoute(user, today, body.includeTomorrow === true) });
+  }
+
   if (p === '/api/reports' && method === 'GET') {
     const from = parseDate(url.searchParams.get('from') || '2000-01-01') || '2000-01-01';
     const to = parseDate(url.searchParams.get('to') || '2999-12-31') || '2999-12-31';
@@ -1538,6 +1712,8 @@ async function api(req, res, url) {
         sales: db.sales.filter((s) => s.userId === user.id),
         payments,
         followups: db.followups.filter((f) => f.userId === user.id),
+        routeVisits: db.routeVisits.filter((v) => v.userId === user.id),
+        routePlans: db.routePlans.filter((r) => r.userId === user.id),
         orders: db.orders.filter((o) => o.userId === user.id).map(publicOrder),
         summary,
       };
@@ -1751,4 +1927,5 @@ module.exports = {
   FOLLOWUP_TYPES, FOLLOWUP_KINDS, followupTypeForDue, buildPixPayload, crc16Ccitt, pixQrSvg, normalizePixText,
   infinitePayHandle, publicBaseUrl, publicOrder, confirmOrder, refundOrder,
   generateRecoveryCodes, normalizeRecoveryCode, recoveryCodesRemaining, buildReceipt, buildXlsx, buildPdf, crc32,
+  ROUTE_VISIT_STATUSES, normalizeNeighborhood, routeMapUrl, buildRoute, routeText,
 };

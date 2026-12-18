@@ -20,7 +20,7 @@ textarea{min-height:96px;resize:vertical}
 .badge.atrasado,.badge.atrasada{background:#fee2e2;color:#991b1b}.badge.quitado,.badge.paga{background:#dcfce7;color:#166534}.badge.parcial{background:#fef3c7;color:#92400e}
 .progress{height:14px;background:#e5eee6;border-radius:999px;overflow:hidden;margin:10px 0}.progress>div{height:100%;background:#16a34a}
 table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:9px 6px;border-bottom:1px solid #e3ece4;text-align:left;vertical-align:top}th{color:#46604d;font-size:13px;text-transform:uppercase}
-.nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #d7e4d8;display:grid;grid-template-columns:repeat(6,1fr);z-index:6;padding-bottom:env(safe-area-inset-bottom)}
+.nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #d7e4d8;display:grid;grid-template-columns:repeat(7,1fr);z-index:6;padding-bottom:env(safe-area-inset-bottom)}
 .nav button{border:0;background:none;padding:10px 1px 9px;font-size:12px;font-weight:700;color:#5b6b5f;cursor:pointer;min-height:62px}
 .nav button span{display:block;font-size:21px;line-height:1.1}.nav button.active{color:#14532d;background:#eef7ef}
 .auth{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:18px;background:linear-gradient(160deg,#14532d,#166534 55%,#22c55e)}

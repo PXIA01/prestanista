@@ -8,6 +8,10 @@ let followupData = null; // {leadDays, queues, followups}
 let followupSel = null; // {type, saleId, clientId, clientName}
 let followupPkg = null;
 let followupForm = { kind: '', manualText: '', offer: '', validUntil: '', includePix: false, customAmount: '' };
+let routeData = null;
+let routeIncludeTomorrow = false;
+let routeNeighborhood = '';
+let routeSearch = '';
 let authMode = 'login';
 let checkoutState = { status: '', message: '', plan: '' };
 let recoveryCodesOnce = null;
@@ -47,6 +51,7 @@ async function api(path, options = {}) {
 async function loadState() {
   state = await api('/api/state');
   try { followupData = await api('/api/followups'); } catch { followupData = null; }
+  try { routeData = (await api('/api/route' + (routeIncludeTomorrow ? '?includeTomorrow=1' : ''))).route; } catch { routeData = null; }
   if (!chargeTab) chargeTab = state.user.settings.followupLeadDays === 1 ? '1dia' : '5dias';
 }
 const clientOf = (sale) => state.clients.find((c) => c.id === sale.clientId) || { name: 'Cliente removido', whatsapp: '' };
@@ -340,7 +345,7 @@ function header() {
   return `<header class="top"><h1>Prestanista</h1><p>${esc(state.user.settings.businessName)} · ${esc(state.user.settings.ownerName)}</p></header>`;
 }
 function nav() {
-  const items = [['inicio', '🏠', 'Início'], ['clientes', '👥', 'Clientes'], ['cobrancas', '📣', 'Cobranças'], ['relatorios', '📊', 'Relatórios'], ['planos', '💎', 'Planos'], ['ajustes', '⚙️', 'Ajustes']];
+  const items = [['inicio', '🏠', 'Início'], ['clientes', '👥', 'Clientes'], ['cobrancas', '📣', 'Cobranças'], ['rota', '🗺️', 'Rota'], ['relatorios', '📊', 'Relatórios'], ['planos', '💎', 'Planos'], ['ajustes', '⚙️', 'Ajustes']];
   return `<nav class="nav">${items.map(([v, icon, label]) => `<button type="button" data-view="${v}" class="${view === v ? 'active' : ''}"><span>${icon}</span>${label}</button>`).join('')}</nav>`;
 }
 function saleCard(sale) {
@@ -514,6 +519,88 @@ function viewCobrancas() {
   </section>`;
 }
 
+
+function routeStopCard(stop, groupKey, index, total) {
+  const sale = saleOf(stop.saleId);
+  const addr = [stop.address, stop.number].filter(Boolean).join(', ');
+  const statusLabel = stop.status === 'atrasado' ? `atrasado ${stop.daysLate} dia(s)` : stop.status === 'amanha' ? 'vence amanhã' : 'vence hoje';
+  const visitLabel = stop.visit ? ({ visitado: '✅ visitado', nao_estava: '🚪 não estava', prometeu: '🤝 prometeu pagar' }[stop.visit.status] || stop.visit.status) : '';
+  const fuType = stop.status === 'atrasado' ? 'atraso' : stop.status === 'amanha' ? '1dia' : 'hoje';
+  return `<article class="item" style="${stop.done ? 'opacity:.82;border-color:#86c79a' : ''}">
+    <h3>${index + 1}. ${esc(stop.clientName)} ${stop.visit ? `<span class="badge parcial">${esc(visitLabel)}${stop.visit.promiseDate ? ' ' + fmtDate(stop.visit.promiseDate) : ''}</span>` : ''}</h3>
+    <div>${esc(stop.item)} · parcela ${stop.installmentN}/${stop.installmentsCount}</div>
+    <div class="small muted">${addr ? esc(addr) + ' · ' : ''}${esc(stop.neighborhood || 'sem bairro')}${stop.reference ? ' · ' + esc(stop.reference) : ''}</div>
+    <div><span class="money">${brl(stop.amountCents)}</span> · ${statusLabel} · vence ${fmtDate(stop.dueDate)} · resta ${brl(stop.remainingCents)}</div>
+    ${stop.visit && stop.visit.note ? `<div class="small muted">Obs.: ${esc(stop.visit.note)}</div>` : ''}
+    <div class="row" style="margin-top:10px">
+      ${stop.mapUrl ? `<a class="btn secondary smallbtn" target="_blank" rel="noopener" href="${esc(stop.mapUrl)}">🗺️ Mapa</a>` : ''}
+      ${digits(stop.clientWhatsapp) && sale ? `<a class="btn secondary smallbtn" target="_blank" rel="noopener" href="${esc(waLink(stop.clientWhatsapp, chargeMessage(sale)))}">WhatsApp</a>` : ''}
+      <button class="btn smallbtn" type="button" data-followup-item="${fuType}|${stop.saleId}|${stop.clientId}">Follow-up</button>
+      <button class="btn ghost smallbtn" type="button" data-open-sale="${stop.saleId}">Carnê</button>
+    </div>
+    ${canWrite() ? `<div class="row" style="margin-top:8px">
+      <button class="btn smallbtn" type="button" data-route-pay="${stop.saleId}" data-amount="${stop.amountCents}">💰 Receber</button>
+      <button class="btn secondary smallbtn" type="button" data-route-visit="${stop.saleId}|visitado">Visitado</button>
+      <button class="btn secondary smallbtn" type="button" data-route-visit="${stop.saleId}|nao_estava">Não estava</button>
+      <button class="btn secondary smallbtn" type="button" data-route-visit="${stop.saleId}|prometeu">Prometeu</button>
+      ${stop.visit ? `<button class="btn ghost smallbtn" type="button" data-route-undo="${stop.visit.id}">Desfazer visita</button>` : ''}
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn ghost smallbtn" type="button" data-route-move-stop="${esc(groupKey)}|${stop.saleId}|-1" ${index === 0 ? 'disabled' : ''}>↑ Subir parada</button>
+      <button class="btn ghost smallbtn" type="button" data-route-move-stop="${esc(groupKey)}|${stop.saleId}|1" ${index === total - 1 ? 'disabled' : ''}>↓ Descer parada</button>
+    </div>` : '<p class="small muted">Modo leitura: consultar, mapa, WhatsApp e exportar liberados; visita e pagamento só com plano ativo.</p>'}
+  </article>`;
+}
+function viewRota() {
+  const route = routeData;
+  if (!route) return `<section class="card"><h2>🗺️ Rota do dia</h2><p class="muted">Não foi possível carregar a rota agora.</p><button class="btn" type="button" id="route-reload">Tentar de novo</button></section>`;
+  const q = routeSearch.toLowerCase();
+  const groups = route.groups
+    .filter((g) => !routeNeighborhood || g.key === routeNeighborhood)
+    .map((g) => ({ ...g, stops: g.stops.filter((s) => !q || [s.clientName, s.item, s.address, g.label].join(' ').toLowerCase().includes(q)) }))
+    .filter((g) => g.stops.length);
+  const pct = route.totals.sales ? Math.round((route.totals.done / route.totals.sales) * 100) : 0;
+  const exportQs = routeIncludeTomorrow ? '?includeTomorrow=1' : '';
+  return `${followupPanel()}<section class="card"><h2>🗺️ Rota do dia — ${fmtDate(route.date)}</h2>
+    <p class="small muted">Hoje + atrasados${routeIncludeTomorrow ? ' + amanhã' : ''}, agrupados por bairro. Nada é enviado automaticamente: mapa, WhatsApp e follow-up abrem para você conferir.</p>
+    <div class="grid">
+      <div><div class="label">Paradas</div><div class="big">${route.totals.done}/${route.totals.sales}</div><div class="small muted">${route.totals.remaining} restante(s)</div></div>
+      <div><div class="label">A receber na rota</div><div class="big">${brl(route.totals.totalCents)}</div><div class="small muted">${route.totals.clients} cliente(s)</div></div>
+      <div><div class="label">Atrasado</div><div class="big" style="color:${route.totals.overdueCents ? '#b91c1c' : 'inherit'}">${brl(route.totals.overdueCents)}</div></div>
+      <div><div class="label">Recebido na rota hoje</div><div class="big">${brl(route.totals.receivedTodayCents)}</div></div>
+    </div>
+    <div class="progress"><div style="width:${pct}%"></div></div>
+    <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="route-tomorrow" style="width:auto;min-height:auto" ${routeIncludeTomorrow ? 'checked' : ''}> Incluir vencimentos de amanhã</label>
+    <div class="row" style="margin-top:10px">
+      <span><label>Bairro</label><select id="route-neighborhood"><option value="">Todos os bairros</option>
+      ${route.groups.map((g) => `<option value="${esc(g.key)}" ${routeNeighborhood === g.key ? 'selected' : ''}>${esc(g.label)} (${g.sales})</option>`).join('')}</select></span>
+      <span><label>Buscar na rota</label><input id="route-search" type="search" placeholder="Cliente, objeto ou rua" value="${esc(routeSearch)}"></span>
+    </div>
+    <p class="row" style="margin-top:12px">
+      <a class="btn secondary" href="/api/route/export.txt${exportQs}">Baixar rota em texto</a>
+      <a class="btn secondary" href="/api/route/export.pdf${exportQs}">Baixar rota em PDF</a>
+      <button class="btn ghost" type="button" onclick="window.print()">Imprimir</button>
+    </p>
+    <p class="small muted">A rota exportada contém endereço e valores dos clientes: compartilhe só com quem trabalha com você.</p>
+  </section>
+  ${groups.map((g, gi) => `<section class="card"><h2>${esc(g.label)}</h2>
+    <p class="small muted">${g.clients} cliente(s) · ${g.sales} carnê(s) · a receber <strong>${brl(g.totalCents)}</strong>${g.overdueCents ? ` · atrasado <strong style="color:#b91c1c">${brl(g.overdueCents)}</strong>` : ''} · ${g.done} feita(s)</p>
+    ${canWrite() ? `<div class="row"><button class="btn ghost smallbtn" type="button" data-route-move-hood="${esc(g.key)}|-1" ${gi === 0 ? 'disabled' : ''}>↑ Subir bairro</button>
+    <button class="btn ghost smallbtn" type="button" data-route-move-hood="${esc(g.key)}|1" ${gi === groups.length - 1 ? 'disabled' : ''}>↓ Descer bairro</button></div>` : ''}
+    ${g.stops.map((s, i) => routeStopCard(s, g.key, i, g.stops.length)).join('')}
+  </section>`).join('') || '<section class="card empty"><h2>Nenhuma parada na rota 🎉</h2><p>Nada vencendo hoje ou atrasado neste filtro.</p></section>'}`;
+}
+async function saveRouteOrder(neighborhoodOrder, stopOrder) {
+  const data = await api('/api/route/order', { method: 'PUT', body: JSON.stringify({ neighborhoodOrder, stopOrder, includeTomorrow: routeIncludeTomorrow }) });
+  routeData = data.route;
+}
+function currentRouteOrder() {
+  return {
+    neighborhoodOrder: routeData.groups.map((g) => g.key),
+    stopOrder: Object.fromEntries(routeData.groups.map((g) => [g.key, g.stops.map((s) => s.saleId)])),
+  };
+}
+
 function viewRelatorios() {
   const month = state.today.slice(0, 7);
   return `<section class="card"><h2>Relatórios</h2><form id="report-form">
@@ -543,6 +630,7 @@ function viewAjustes() {
     <label>Seu WhatsApp</label><input id="st-whatsapp" maxlength="30" inputmode="tel" value="${esc(s.whatsapp)}" placeholder="(92) 9 9999-9999">
     <label>Chave Pix para cobrança</label><input id="st-pix" maxlength="160" value="${esc(s.pixKey)}" placeholder="CPF, telefone, e-mail ou chave aleatória">
     <label>Cidade do recebedor Pix (para o QR Code)</label><input id="st-pix-city" maxlength="60" value="${esc(s.pixCity || 'Manaus')}" placeholder="Manaus">
+    <label>Cidade da rota do dia (para abrir o mapa)</label><input id="st-route-city" maxlength="60" value="${esc(s.routeCity || s.pixCity || 'Manaus')}" placeholder="Manaus">
     <label>Lembrete de follow-up padrão</label><select id="st-lead">
       <option value="5" ${Number(s.followupLeadDays) === 5 ? 'selected' : ''}>5 dias antes do vencimento</option>
       <option value="1" ${Number(s.followupLeadDays) === 1 ? 'selected' : ''}>1 dia antes do vencimento</option></select>
@@ -615,6 +703,7 @@ function render() {
   else if (view === 'clientes') body = viewClientes();
   else if (view === 'nova-venda') body = canWrite() ? viewNovaVenda(window._preselectedClient) : viewPlanos();
   else if (view === 'cobrancas') body = viewCobrancas();
+  else if (view === 'rota') body = viewRota();
   else if (view === 'relatorios') body = viewRelatorios();
   else if (view === 'planos') body = viewPlanos();
   else if (view === 'ajustes') body = viewAjustes();
@@ -627,6 +716,69 @@ async function refresh(msg) { await loadState(); render(); if (msg) toast(msg); 
 function bind() {
   app.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => { view = b.dataset.view; selectedSaleId = null; render(); });
   app.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => { view = b.dataset.go; selectedSaleId = null; render(); });
+  
+  const routeTomorrow = document.getElementById('route-tomorrow');
+  if (routeTomorrow) routeTomorrow.onchange = async () => {
+    routeIncludeTomorrow = routeTomorrow.checked;
+    try { routeData = (await api('/api/route' + (routeIncludeTomorrow ? '?includeTomorrow=1' : ''))).route; } catch (e) { toast(e.message); }
+    render();
+  };
+  const routeHood = document.getElementById('route-neighborhood');
+  if (routeHood) routeHood.onchange = () => { routeNeighborhood = routeHood.value; render(); };
+  const routeSearchInput = document.getElementById('route-search');
+  if (routeSearchInput) routeSearchInput.oninput = () => {
+    routeSearch = routeSearchInput.value;
+    const pos = routeSearchInput.selectionStart;
+    render();
+    const again = document.getElementById('route-search');
+    if (again) { again.focus(); again.setSelectionRange(pos, pos); }
+  };
+  const routeReload = document.getElementById('route-reload');
+  if (routeReload) routeReload.onclick = () => refresh('Rota atualizada!');
+  app.querySelectorAll('[data-route-visit]').forEach((b) => b.onclick = async () => {
+    const [saleId, status] = b.dataset.routeVisit.split('|');
+    let promiseDate = null;
+    if (status === 'prometeu') {
+      promiseDate = prompt('Prometeu pagar em qual data? Use AAAA-MM-DD', addDays(state.today, 1));
+      if (!promiseDate) return;
+    }
+    const note = prompt('Observação da visita (opcional):', '') || '';
+    try {
+      const data = await api('/api/route/visits', { method: 'POST', body: JSON.stringify({ saleId, status, promiseDate, note, includeTomorrow: routeIncludeTomorrow }) });
+      routeData = data.route; render(); toast('Visita registrada na rota!');
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-route-undo]').forEach((b) => b.onclick = async () => {
+    try {
+      const data = await api('/api/route/visits/' + b.dataset.routeUndo + (routeIncludeTomorrow ? '?includeTomorrow=1' : ''), { method: 'DELETE' });
+      routeData = data.route; render(); toast('Visita desfeita.');
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-route-pay]').forEach((b) => b.onclick = async () => {
+    const suggested = (Number(b.dataset.amount) / 100).toFixed(2).replace('.', ',');
+    const amount = prompt('Valor recebido agora (R$):', suggested);
+    if (!amount) return;
+    const method = prompt('Forma: Pix, Dinheiro, Cartão ou Transferência', 'Pix') || 'Pix';
+    try {
+      await api('/api/sales/' + b.dataset.routePay + '/payments', { method: 'POST', body: JSON.stringify({ amount, date: state.today, method, note: 'Recebido na rota do dia' }) });
+      await loadState(); render(); toast('Pagamento registrado! Recibo no carnê.');
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-route-move-hood]').forEach((b) => b.onclick = async () => {
+    const [key, dirRaw] = b.dataset.routeMoveHood.split('|'); const dir = Number(dirRaw);
+    const order = currentRouteOrder(); const i = order.neighborhoodOrder.indexOf(key); const j = i + dir;
+    if (i < 0 || j < 0 || j >= order.neighborhoodOrder.length) return;
+    [order.neighborhoodOrder[i], order.neighborhoodOrder[j]] = [order.neighborhoodOrder[j], order.neighborhoodOrder[i]];
+    try { await saveRouteOrder(order.neighborhoodOrder, order.stopOrder); render(); } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-route-move-stop]').forEach((b) => b.onclick = async () => {
+    const [key, saleId, dirRaw] = b.dataset.routeMoveStop.split('|'); const dir = Number(dirRaw);
+    const order = currentRouteOrder(); const list = order.stopOrder[key] || [];
+    const i = list.indexOf(saleId); const j = i + dir;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    try { await saveRouteOrder(order.neighborhoodOrder, order.stopOrder); render(); } catch (e) { toast(e.message); }
+  });
   app.querySelectorAll('[data-checkout]').forEach((b) => b.onclick = async () => {
     const plan = b.dataset.checkout;
     checkoutState = { status: 'loading', message: 'Abrindo checkout seguro da InfinitePay…', plan };
@@ -846,7 +998,7 @@ function bind() {
   if (settingsForm) settingsForm.onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api('/api/settings', { method: 'PUT', body: JSON.stringify({ businessName: v('st-business'), ownerName: v('st-owner'), whatsapp: v('st-whatsapp'), pixKey: v('st-pix'), pixCity: v('st-pix-city'), followupLeadDays: Number(v('st-lead')), messageTemplate: v('st-message'), followupReminderTemplate: v('st-fu-reminder'), followupChargeTemplate: v('st-fu-charge'), followupPromoTemplate: v('st-fu-promo') }) });
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify({ businessName: v('st-business'), ownerName: v('st-owner'), whatsapp: v('st-whatsapp'), pixKey: v('st-pix'), pixCity: v('st-pix-city'), routeCity: v('st-route-city'), followupLeadDays: Number(v('st-lead')), messageTemplate: v('st-message'), followupReminderTemplate: v('st-fu-reminder'), followupChargeTemplate: v('st-fu-charge'), followupPromoTemplate: v('st-fu-promo') }) });
       await refresh('Ajustes salvos!');
     } catch (err) { toast(err.message); }
   };
