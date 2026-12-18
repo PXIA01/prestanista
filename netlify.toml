@@ -4,7 +4,7 @@
 # publicados como arquivo estático. A API roda em Netlify Functions e os
 # dados ficam no Postgres do Neon (DATABASE_URL nas variáveis da Netlify).
 [build]
-  command = "mkdir -p dist && (cp index.html app.js styles.css manifest.webmanifest dist/ 2>/dev/null || cp public/index.html public/app.js public/styles.css public/manifest.webmanifest dist/)"
+  command = "mkdir -p dist && (cp index.html app.js styles.css manifest.webmanifest og-image.png dist/ 2>/dev/null || cp public/index.html public/app.js public/styles.css public/manifest.webmanifest public/og-image.png dist/)"
   publish = "dist"
   functions = "netlify/functions"
 
