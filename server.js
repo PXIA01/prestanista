@@ -510,8 +510,59 @@ function refundOrder(order, now = Date.now()) {
   return { refunded: true, subscription: user ? subscriptionStatus(user, now) : null };
 }
 
+// ---------- recuperação de senha por códigos de uso único ----------
+// Sem depender de e-mail/domínio verificado: a conta gera 8 códigos,
+// mostrados uma única vez; no banco ficam só hashes SHA-256. Regenerar
+// invalida os antigos. Reset derruba todas as sessões. Provedor de e-mail
+// (ex.: Resend) é opcional futuro e NÃO está prometido/ativado aqui.
+const RECOVERY_CODE_COUNT = 8;
+const normalizeRecoveryCode = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function generateRecoveryCodes(user, now = Date.now()) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const codes = [];
+  while (codes.length < RECOVERY_CODE_COUNT) {
+    const bytes = crypto.randomBytes(12);
+    const raw = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+    const formatted = raw.match(/.{1,4}/g).join('-');
+    if (!codes.includes(formatted)) codes.push(formatted);
+  }
+  user.recoveryCodes = codes.map((code) => ({ hash: sha256(normalizeRecoveryCode(code)), createdAt: now, usedAt: null }));
+  user.recoveryCodesGeneratedAt = now;
+  return codes;
+}
+function recoveryCodesRemaining(user) {
+  return Array.isArray(user.recoveryCodes) ? user.recoveryCodes.filter((c) => c && !c.usedAt).length : 0;
+}
 function publicUser(u) {
-  return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: ensureSettings(u), createdAt: u.createdAt, subscription: subscriptionStatus(u) };
+  return { id: u.id, businessName: u.businessName, ownerName: u.ownerName, email: u.email, settings: ensureSettings(u), createdAt: u.createdAt, subscription: subscriptionStatus(u), recoveryCodesRemaining: recoveryCodesRemaining(u), recoveryCodesGeneratedAt: u.recoveryCodesGeneratedAt ? new Date(u.recoveryCodesGeneratedAt).toISOString() : null };
+}
+function buildReceipt(user, saleRaw, payment, today = todayTZ()) {
+  const sale = enrichSale(saleRaw, today);
+  const client = db.clients.find((c) => c.id === sale.clientId && c.userId === user.id) || {};
+  ensureSettings(user);
+  const next = sale.nextInstallment;
+  return {
+    businessName: user.settings.businessName,
+    ownerName: user.settings.ownerName,
+    clientName: client.name || 'Cliente',
+    item: sale.item,
+    paymentId: payment.id,
+    amountCents: payment.amountCents,
+    amountText: brlText(payment.amountCents),
+    method: payment.method,
+    date: payment.date,
+    dateText: fmtDateBR(payment.date),
+    totalCents: sale.totalCents,
+    downPaymentCents: sale.downPaymentCents,
+    paidCents: sale.downPaymentCents + sale.paidCents,
+    remainingCents: sale.remainingCents,
+    totalText: brlText(sale.totalCents),
+    paidText: brlText(sale.downPaymentCents + sale.paidCents),
+    remainingText: brlText(sale.remainingCents),
+    status: sale.status,
+    nextInstallment: next ? { n: next.n, count: sale.installments.length, dueDate: next.dueDate, dueDateText: fmtDateBR(next.dueDate), amountCents: next.remainingCents, amountText: brlText(next.remainingCents) } : null,
+    generatedAt: new Date().toISOString(),
+  };
 }
 function defaultSettings(businessName, ownerName) {
   return {
@@ -845,6 +896,122 @@ function sendCsv(res, filename, rows) {
 }
 const brl = (cents) => (cents / 100).toFixed(2).replace('.', ',');
 
+// ---------- exportações: XLSX real, PDF e backup JSON ----------
+// XLSX é um ZIP de XMLs; geramos aqui sem dependência pesada (entradas
+// armazenadas, CRC32 próprio). PDF é gerado como texto WinAnsi simples.
+const CRC32_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; table[n] = c; }
+  return table;
+})();
+function crc32(buf) {
+  let crc = 0xFFFFFFFF;
+  for (const byte of buf) crc = CRC32_TABLE[(crc ^ byte) & 0xFF] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function zipStore(entries) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const body = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+    const crc = crc32(body);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8); local.writeUInt16LE(0, 10); local.writeUInt16LE(0x21, 12);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(body.length, 18); local.writeUInt32LE(body.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26); local.writeUInt16LE(0, 28);
+    locals.push(local, nameBuf, body);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8); central.writeUInt16LE(0, 10); central.writeUInt16LE(0, 12); central.writeUInt16LE(0x21, 14);
+    central.writeUInt32LE(crc, 16); central.writeUInt32LE(body.length, 20); central.writeUInt32LE(body.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28); central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += local.length + nameBuf.length + body.length;
+  }
+  const centralSize = centrals.reduce((a, b) => a + b.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, ...centrals, end]);
+}
+const xmlEscape = (v) => String(v == null ? '' : v).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
+function sheetXml(rows) {
+  const colName = (i) => { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+  const body = rows.map((row, r) => '<row r="' + (r + 1) + '">' + row.map((cell, c) => {
+    const ref = colName(c) + (r + 1);
+    return typeof cell === 'number' && Number.isFinite(cell)
+      ? `<c r="${ref}"><v>${cell}</v></c>`
+      : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(cell)}</t></is></c>`;
+  }).join('') + '</row>').join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${body}</sheetData></worksheet>`;
+}
+function buildXlsx(sheets) {
+  const entries = [
+    { name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` },
+    { name: '_rels/.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+    { name: 'xl/workbook.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((s, i) => `<sheet name="${xmlEscape(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>` },
+    { name: 'xl/_rels/workbook.xml.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}</Relationships>` },
+    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s.rows) })),
+  ];
+  return zipStore(entries);
+}
+function pdfEscape(v) {
+  return String(v == null ? '' : v).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+function buildPdf(lines) {
+  const perPage = 46;
+  const pages = [];
+  for (let i = 0; i < Math.max(1, lines.length); i += perPage) pages.push(lines.slice(i, i + perPage));
+  const objects = [];
+  const add = (body) => { objects.push(Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'latin1')); return objects.length; };
+  const fontId = 3;
+  const pageIds = pages.map((_, i) => 4 + i * 2);
+  add('<< /Type /Catalog /Pages 2 0 R >>');
+  add(`<< /Type /Pages /Kids [${pageIds.map((id) => id + ' 0 R').join(' ')}] /Count ${pages.length} >>`);
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  pages.forEach((pageLines, i) => {
+    const contentId = pageIds[i] + 1;
+    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+    const stream = ['BT /F1 11 Tf 42 800 Td 15 TL', ...pageLines.map((line, idx) => `${idx ? 'T* ' : ''}(${pdfEscape(line)}) Tj`), 'ET'].join('\n');
+    const streamBuf = Buffer.from(stream, 'latin1');
+    add(Buffer.concat([Buffer.from(`<< /Length ${streamBuf.length} >>\nstream\n`, 'latin1'), streamBuf, Buffer.from('\nendstream', 'latin1')]));
+  });
+  let out = Buffer.from('%PDF-1.4\n', 'latin1');
+  const offsets = [0];
+  objects.forEach((body, i) => {
+    offsets.push(out.length);
+    out = Buffer.concat([out, Buffer.from(`${i + 1} 0 obj\n`, 'latin1'), body, Buffer.from('\nendobj\n', 'latin1')]);
+  });
+  const xrefAt = out.length;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`;
+  return Buffer.concat([out, Buffer.from(xref, 'latin1')]);
+}
+function sendDownload(res, filename, contentType, body) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': buf.length, 'Content-Disposition': `attachment; filename="${filename}"`, 'Cache-Control': 'no-store' });
+  res.end(buf);
+}
+function accountExportData(user, today = todayTZ()) {
+  const clients = db.clients.filter((c) => c.userId === user.id);
+  const clientsById = new Map(clients.map((c) => [c.id, c]));
+  const sales = db.sales.filter((s) => s.userId === user.id).map((s) => enrichSale(s, today));
+  const salesById = new Map(sales.map((s) => [s.id, s]));
+  const payments = db.payments.filter((p) => p.userId === user.id).sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt);
+  const summary = {
+    clients: clients.length, sales: sales.length,
+    totalCents: sales.reduce((a, s) => a + s.totalCents, 0),
+    receivedCents: sales.reduce((a, s) => a + s.downPaymentCents + s.paidCents, 0),
+    receivableCents: sales.reduce((a, s) => a + s.remainingCents, 0),
+    overdueCents: sales.reduce((a, s) => a + s.overdueCents, 0),
+    paymentsCount: payments.filter((p) => !p.voided).length,
+  };
+  return { clients, clientsById, sales, salesById, payments, summary };
+}
+
 function validateClient(body) {
   const c = {
     name: str(body.name, 120), whatsapp: str(body.whatsapp, 30), address: str(body.address, 160),
@@ -935,10 +1102,11 @@ async function api(req, res, url) {
     const salt = crypto.randomBytes(16).toString('hex');
     const now = Date.now();
     const user = { id: id(), businessName, ownerName, email, salt, passHash: hashPassword(password, salt), createdAt: now, settings: defaultSettings(businessName, ownerName), subscription: newSubscription(now) };
+    const recoveryCodes = generateRecoveryCodes(user, now);
     db.users.push(user);
     const cookie = startSession(res, user);
     await saveDb();
-    return sendJson(res, 201, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
+    return sendJson(res, 201, { ok: true, user: publicUser(user), recoveryCodes }, { 'Set-Cookie': cookie });
   }
   if (p === '/api/auth/login' && method === 'POST') {
     if (rateLimited('login:' + clientIp(req), 30, 900e3)) return fail(res, 429, 'Muitas tentativas. Aguarde um pouco.');
@@ -949,6 +1117,27 @@ async function api(req, res, url) {
     const cookie = startSession(res, user);
     await saveDb();
     return sendJson(res, 200, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
+  }
+  if (p === '/api/auth/reset-password' && method === 'POST') {
+    const email = str(body.email, 160).toLowerCase();
+    if (rateLimited('reset:' + clientIp(req), 10, 900e3) || rateLimited('reset-email:' + email, 10, 900e3)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde um pouco e tente de novo.');
+    }
+    const codeHash = sha256(normalizeRecoveryCode(body.code));
+    const newPassword = String(body.newPassword || body.password || '');
+    const user = db.users.find((u) => u.email === email);
+    const record = user && Array.isArray(user.recoveryCodes)
+      ? user.recoveryCodes.find((c) => c && !c.usedAt && safeEqual(c.hash, codeHash)) : null;
+    // Resposta genérica: não revela se o e-mail existe ou se o código errou.
+    if (!user || !record || newPassword.length < 8) {
+      return fail(res, 400, 'Não foi possível redefinir. Confira e-mail, código de recuperação e nova senha (mínimo de 8 caracteres).');
+    }
+    record.usedAt = Date.now();
+    user.salt = crypto.randomBytes(16).toString('hex');
+    user.passHash = hashPassword(newPassword, user.salt);
+    db.sessions = db.sessions.filter((s) => s.userId !== user.id);
+    await saveDb();
+    return sendJson(res, 200, { ok: true, message: 'Senha redefinida. Faça login com a nova senha.' });
   }
   if (p === '/api/auth/logout' && method === 'POST') {
     const token = cookies(req).prestanista_session;
@@ -983,7 +1172,8 @@ async function api(req, res, url) {
   const subscription = subscriptionStatus(user);
   const followupGenerate = p === '/api/followups/generate' && method === 'POST';
   const checkoutRoute = (p === '/api/checkout' || p === '/api/checkout/confirm') && method === 'POST';
-  if (subscription.status === 'expired' && method !== 'GET' && !followupGenerate && !checkoutRoute) {
+  const recoveryRoute = p === '/api/auth/recovery-codes' && method === 'POST';
+  if (subscription.status === 'expired' && method !== 'GET' && !followupGenerate && !checkoutRoute && !recoveryRoute) {
     return sendJson(res, 402, {
       ok: false,
       code: 'SUBSCRIPTION_EXPIRED',
@@ -1063,6 +1253,22 @@ async function api(req, res, url) {
   }
 
   if (p === '/api/me' && method === 'GET') return sendJson(res, 200, { ok: true, user: publicUser(user), subscription, today });
+  if (p === '/api/auth/recovery-codes' && method === 'POST') {
+    if (rateLimited('recovery-gen:' + user.id, 5, 3600e3)) return fail(res, 429, 'Muitas gerações de códigos. Aguarde um pouco.');
+    const currentPassword = String(body.currentPassword || '');
+    if (!safeEqual(user.passHash, hashPassword(currentPassword, user.salt))) return fail(res, 401, 'Senha atual incorreta.');
+    const recoveryCodes = generateRecoveryCodes(user);
+    await saveDb();
+    return sendJson(res, 201, { ok: true, recoveryCodes, recoveryCodesRemaining: recoveryCodesRemaining(user), user: publicUser(user) });
+  }
+  const receiptMatch = p.match(/^\/api\/receipts\/([^/]+)$/);
+  if (receiptMatch && method === 'GET') {
+    const payment = db.payments.find((pay) => pay.id === receiptMatch[1] && pay.userId === user.id && !pay.voided);
+    if (!payment) return fail(res, 404, 'Pagamento não encontrado.');
+    const sale = db.sales.find((s) => s.id === payment.saleId && s.userId === user.id);
+    if (!sale) return fail(res, 404, 'Carnê não encontrado.');
+    return sendJson(res, 200, { ok: true, receipt: buildReceipt(user, sale, payment, today) });
+  }
   if (p === '/api/state' && method === 'GET') {
     const clients = mine(db.clients).map((c) => {
       const sales = mine(db.sales).filter((s) => s.clientId === c.id).map((s) => enrichSale(s, today));
@@ -1164,7 +1370,7 @@ async function api(req, res, url) {
     if (!METHODS.includes(payMethod)) return fail(res, 400, 'Forma de pagamento inválida.');
     const payment = { id: id(), userId: user.id, saleId: sale.id, amountCents, date, method: payMethod, note: str(body.note, 300), voided: false, createdAt: Date.now() };
     db.payments.push(payment); await saveDb();
-    return sendJson(res, 201, { ok: true, payment, sale: enrichSale(sale, today) });
+    return sendJson(res, 201, { ok: true, payment, sale: enrichSale(sale, today), receipt: buildReceipt(user, sale, payment, today) });
   }
   const voidMatch = p.match(/^\/api\/payments\/([^/]+)\/void$/);
   if (voidMatch && method === 'POST') {
@@ -1264,30 +1470,81 @@ async function api(req, res, url) {
     return sendJson(res, 200, { ok: true, from, to, receivedCents: payments.reduce((a, pay) => a + pay.amountCents, 0), paymentsCount: payments.length, receivableCents: sales.reduce((a, s) => a + s.remainingCents, 0), overdueCents: sales.reduce((a, s) => a + s.overdueCents, 0), byClient });
   }
   if (p.startsWith('/api/export/') && method === 'GET') {
-    const kind = p.split('/').pop().replace('.csv', '');
-    const clientsById = new Map(mine(db.clients).map((c) => [c.id, c]));
-    if (kind === 'clientes') {
-      const rows = [['Nome', 'WhatsApp', 'Endereço', 'Número', 'Bairro', 'Referência', 'Onde trabalha', 'Observação']];
-      for (const c of mine(db.clients)) rows.push([c.name, c.whatsapp, c.address, c.number, c.neighborhood, c.reference, c.workplace, c.note]);
-      return sendCsv(res, 'prestanista-clientes.csv', rows);
+    const file = p.split('/').pop();
+    const { clients, clientsById, sales, salesById, payments, summary } = accountExportData(user, today);
+    const clientRows = [['Nome', 'WhatsApp', 'Endereço', 'Número', 'Bairro', 'Referência', 'Onde trabalha', 'Observação', 'Saldo devedor (R$)', 'Atrasado (R$)']];
+    for (const c of clients) {
+      const cs = sales.filter((s) => s.clientId === c.id);
+      clientRows.push([c.name, c.whatsapp, c.address, c.number, c.neighborhood, c.reference, c.workplace, c.note,
+        cs.reduce((a, s) => a + s.remainingCents, 0) / 100, cs.reduce((a, s) => a + s.overdueCents, 0) / 100]);
     }
-    if (kind === 'carnes') {
-      const rows = [['Cliente', 'Objeto', 'Total', 'Entrada', 'Pago', 'Resta', 'Atrasado', 'Status', 'Frequência', 'Primeira parcela']];
-      for (const s of mine(db.sales).map((x) => enrichSale(x, today))) rows.push([clientsById.get(s.clientId)?.name || '', s.item, brl(s.totalCents), brl(s.downPaymentCents), brl(s.paidCents), brl(s.remainingCents), brl(s.overdueCents), s.status, s.frequency, s.firstDueDate]);
-      return sendCsv(res, 'prestanista-carnes.csv', rows);
+    const saleRows = [['Cliente', 'Objeto', 'Total (R$)', 'Entrada (R$)', 'Pago (R$)', 'Resta (R$)', 'Atrasado (R$)', 'Status', 'Frequência', 'Primeira parcela', 'Parcelas']];
+    for (const s of sales) saleRows.push([clientsById.get(s.clientId)?.name || '', s.item, s.totalCents / 100, s.downPaymentCents / 100,
+      s.paidCents / 100, s.remainingCents / 100, s.overdueCents / 100, s.status, s.frequency, fmtDateBR(s.firstDueDate), s.installments.length]);
+    const installmentRows = [['Cliente', 'Objeto', 'Parcela', 'Vencimento', 'Valor (R$)', 'Pago (R$)', 'Resta (R$)', 'Status']];
+    for (const s of sales) for (const i of s.installments) {
+      installmentRows.push([clientsById.get(s.clientId)?.name || '', s.item, `${i.n} de ${s.installments.length}`, fmtDateBR(i.dueDate),
+        i.amountCents / 100, i.paidCents / 100, i.remainingCents / 100, i.status]);
     }
-    if (kind === 'pagamentos') {
-      const salesById = new Map(mine(db.sales).map((s) => [s.id, s]));
-      const rows = [['Data', 'Cliente', 'Objeto', 'Valor', 'Forma', 'Observação', 'Estornado']];
-      for (const pay of mine(db.payments).sort((a, b) => a.date.localeCompare(b.date))) {
-        const s = salesById.get(pay.saleId);
-        rows.push([pay.date, s ? (clientsById.get(s.clientId)?.name || '') : '', s?.item || '', brl(pay.amountCents), pay.method, pay.note, pay.voided ? 'sim' : 'não']);
-      }
-      return sendCsv(res, 'prestanista-pagamentos.csv', rows);
+    const paymentRows = [['Data', 'Cliente', 'Objeto', 'Valor (R$)', 'Forma', 'Observação', 'Estornado']];
+    for (const pay of payments) {
+      const s = salesById.get(pay.saleId);
+      paymentRows.push([fmtDateBR(pay.date), s ? (clientsById.get(s.clientId)?.name || '') : '', s?.item || '', pay.amountCents / 100, pay.method, pay.note, pay.voided ? 'sim' : 'não']);
+    }
+    const summaryRows = [['Resumo Prestanista', 'Valor'],
+      ['Gerado em', fmtDateBR(today)], ['Crediário', user.settings.businessName], ['Responsável', user.settings.ownerName],
+      ['Clientes', summary.clients], ['Carnês', summary.sales], ['Total vendido (R$)', summary.totalCents / 100],
+      ['Recebido com entradas (R$)', summary.receivedCents / 100], ['A receber (R$)', summary.receivableCents / 100],
+      ['Atrasado (R$)', summary.overdueCents / 100], ['Pagamentos registrados', summary.paymentsCount]];
+    if (file === 'clientes.csv') return sendCsv(res, 'prestanista-clientes.csv', clientRows);
+    if (file === 'carnes.csv') return sendCsv(res, 'prestanista-carnes.csv', saleRows);
+    if (file === 'parcelas.csv') return sendCsv(res, 'prestanista-parcelas.csv', installmentRows);
+    if (file === 'pagamentos.csv') return sendCsv(res, 'prestanista-pagamentos.csv', paymentRows);
+    if (file === 'resumo.csv') return sendCsv(res, 'prestanista-resumo.csv', summaryRows);
+    if (file === 'completo.xlsx') {
+      const xlsx = buildXlsx([
+        { name: 'Resumo', rows: summaryRows }, { name: 'Clientes', rows: clientRows },
+        { name: 'Carnes', rows: saleRows }, { name: 'Parcelas', rows: installmentRows },
+        { name: 'Pagamentos', rows: paymentRows },
+      ]);
+      return sendDownload(res, 'prestanista-completo.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xlsx);
+    }
+    if (file === 'completo.pdf') {
+      const money = (cents) => brlText(cents);
+      const lines = [
+        `PRESTANISTA - ${user.settings.businessName}`,
+        `Responsavel: ${user.settings.ownerName} | Gerado em ${fmtDateBR(today)}`,
+        '',
+        `Clientes: ${summary.clients} | Carnes: ${summary.sales}`,
+        `Total vendido: ${money(summary.totalCents)} | Recebido: ${money(summary.receivedCents)}`,
+        `A receber: ${money(summary.receivableCents)} | Atrasado: ${money(summary.overdueCents)}`,
+        '', 'CLIENTES',
+        ...clients.map((c) => `- ${c.name} | ${c.whatsapp || 'sem WhatsApp'} | ${c.neighborhood || 'sem bairro'}`),
+        '', 'CARNES',
+        ...sales.map((s) => `- ${clientsById.get(s.clientId)?.name || ''} | ${s.item} | total ${money(s.totalCents)} | resta ${money(s.remainingCents)} | ${s.status}`),
+        '', 'PARCELAS',
+        ...sales.flatMap((s) => s.installments.map((i) => `- ${clientsById.get(s.clientId)?.name || ''} | ${s.item} | ${i.n}/${s.installments.length} | ${fmtDateBR(i.dueDate)} | resta ${money(i.remainingCents)} | ${i.status}`)),
+        '', 'PAGAMENTOS',
+        ...payments.map((pay) => { const s = salesById.get(pay.saleId); return `- ${fmtDateBR(pay.date)} | ${s ? (clientsById.get(s.clientId)?.name || '') : ''} | ${s?.item || ''} | ${money(pay.amountCents)} | ${pay.method}${pay.voided ? ' | ESTORNADO' : ''}`; }),
+      ].map((line) => String(line).slice(0, 118));
+      return sendDownload(res, 'prestanista-completo.pdf', 'application/pdf', buildPdf(lines));
+    }
+    if (file === 'backup.json') {
+      const backup = {
+        app: 'Prestanista', backupVersion: 1, exportedAt: new Date().toISOString(),
+        warning: 'Guarde em lugar seguro: contem dados dos seus clientes e carnes. Nao contem senha nem codigos de recuperacao.',
+        account: { businessName: user.businessName, ownerName: user.ownerName, email: user.email, createdAt: user.createdAt, settings: user.settings, subscription: user.subscription },
+        clients,
+        sales: db.sales.filter((s) => s.userId === user.id),
+        payments,
+        followups: db.followups.filter((f) => f.userId === user.id),
+        orders: db.orders.filter((o) => o.userId === user.id).map(publicOrder),
+        summary,
+      };
+      return sendDownload(res, 'prestanista-backup.json', 'application/json; charset=utf-8', JSON.stringify(backup, null, 2));
     }
     return fail(res, 404, 'Exportação não encontrada.');
   }
-
   return fail(res, 404, 'Rota não encontrada.');
 }
 
@@ -1334,6 +1591,9 @@ function captureResponse() {
     result() {
       const headers = {};
       const multiValueHeaders = {};
+      const rawBody = Buffer.concat(chunks);
+      const contentType = String(this.headers['Content-Type'] || this.headers['content-type'] || '');
+      const isBinary = /spreadsheetml|application\/pdf|image\//.test(contentType);
       for (const [name, value] of Object.entries(this.headers)) {
         if (name.toLowerCase() === 'set-cookie') {
           multiValueHeaders['Set-Cookie'] = Array.isArray(value) ? value.map(String) : [String(value)];
@@ -1341,7 +1601,7 @@ function captureResponse() {
           headers[name] = Array.isArray(value) ? value.join(', ') : String(value);
         }
       }
-      return { statusCode: this.statusCode, headers, multiValueHeaders, body: Buffer.concat(chunks).toString('utf8') };
+      return { statusCode: this.statusCode, headers, multiValueHeaders, body: isBinary ? rawBody.toString('base64') : rawBody.toString('utf8'), isBase64Encoded: isBinary };
     },
   };
   return res;
@@ -1434,7 +1694,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=u
 function serveStatic(req, res, url) {
   let pathname = decodeURIComponent(url.pathname);
   if (pathname === '/') pathname = '/index.html';
-  const allowed = ['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/og-image.png'];
+  const allowed = ['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/og-image.png', '/service-worker.js', '/icon-192.png', '/icon-512.png'];
   if (!allowed.includes(pathname)) { res.writeHead(404); return res.end('Não encontrado'); }
   const file = path.normalize(path.join(PUBLIC_DIR, pathname));
   if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Proibido'); }
@@ -1445,7 +1705,7 @@ function serveStatic(req, res, url) {
         res.writeHead(200, { 'Content-Type': MIME['.html'] }); res.end(html);
       });
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': pathname === '/index.html' ? 'no-cache' : 'public, max-age=3600' });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': ['/index.html', '/service-worker.js'].includes(pathname) ? 'no-cache' : 'public, max-age=3600' });
     res.end(data);
   });
 }
@@ -1490,4 +1750,5 @@ module.exports = {
   TRIAL_DAYS, PLANS, newSubscription, ensureSubscription, subscriptionStatus, activateSubscription,
   FOLLOWUP_TYPES, FOLLOWUP_KINDS, followupTypeForDue, buildPixPayload, crc16Ccitt, pixQrSvg, normalizePixText,
   infinitePayHandle, publicBaseUrl, publicOrder, confirmOrder, refundOrder,
+  generateRecoveryCodes, normalizeRecoveryCode, recoveryCodesRemaining, buildReceipt, buildXlsx, buildPdf, crc32,
 };

@@ -91,16 +91,19 @@ ser confirmado na tela de planos ao criar a conta, sem cadastrar cartão:
 - **Primeira chamada pode demorar:** Function fria + Neon acordando do
   scale-to-zero somam alguns segundos na primeira abertura após um tempo
   parado. Não é o ~1 minuto do Render, mas avisar os testadores.
-- Sem recuperação de senha por e-mail ainda: quem esquecer a senha perde o
-  acesso nesta versão. Avisar e guardar a senha.
+- Recuperação de senha por **códigos de uso único** (sem depender de
+  e-mail/domínio): cadastro mostra 8 códigos uma vez, Ajustes regenera com
+  senha atual invalidando os antigos, reset derruba sessões. **Não** é
+  recuperação por e-mail; provedor de e-mail é opcional futuro.
 - **Checkout VIP InfinitePay:** 7 dias grátis a partir do cadastro; depois
   **R$ 19,90/mês** (30 dias) ou **R$ 149,90/ano** (365 dias, economia de
   R$ 88,90/ano). Na tela Planos, **Assinar** abre o checkout InfinitePay e o
   pagamento confirmado ativa automaticamente (webhook + `payment_check`).
   WhatsApp (92) 98600-1217 e ativação manual admin continuam como reserva.
-  Sem renovação automática escondida. **Ainda não provado em produção:**
-  falta deploy desta versão e uma compra real de teste aprovada por Deulen.
-- Backup: exportar CSV pelo app de tempos em tempos; o Neon Free não substitui
+  Sem renovação automática escondida. Publicado e provado com compra real
+  de teste de R$ 19,90 em 17/12/2026 (VIP ativou sozinho).
+- Backup/exportação: Excel completo (.xlsx), PDF, CSVs e backup JSON da
+  conta em Relatórios; guardar em lugar seguro. O Neon Free não substitui
   backup próprio dos dados dos prestamistas.
 
 ## Teste de 7 dias e planos (mensal/anual)
@@ -336,3 +339,32 @@ idem `netlify.toml` na raiz. Conferir a lista final antes de commitar.
 - Fuso `America/Boa_Vista` para “hoje”, vencimentos e recebido do dia.
 - Mensagem de cobrança é só montada/copiada ou abre a conversa no WhatsApp;
   **nada é enviado automaticamente**.
+
+
+## Pacote Essencial VIP (17/12/2026, local, aguardando deploy)
+
+- **Recuperação de senha por códigos:** conta nova recebe 8 códigos de uso
+  único mostrados uma vez (copiar/baixar); no banco ficam só hashes.
+  Contas existentes geram nos **Ajustes** confirmando a senha atual;
+  regenerar invalida os antigos. Tela **Esqueci minha senha** pede e-mail,
+  código e nova senha, com rate limit, erro genérico e sessões derrubadas
+  após o reset. Não depende de domínio/provedor de e-mail e não promete
+  e-mail: um provedor (ex.: Resend com domínio verificado) pode entrar
+  depois como opcional, com chave só nas variáveis da hospedagem.
+- **PWA instalável:** manifest completo, ícones PNG 192/512 (maskable),
+  `display: standalone`, service worker que cacheia só a interface pública
+  (HTML/CSS/JS/manifest/ícones) e **nunca** `/api/` nem dados privados.
+  Ajustes mostra **Instalar aplicativo** quando o navegador oferece o
+  prompt e instruções Android/iPhone quando não oferece.
+- **Recibo em imagem:** após pagamento e em cada pagamento do carnê, botão
+  **Recibo imagem** gera PNG 1080x1350 com crediário/responsável, cliente,
+  objeto, valor pago, forma/data, total/pago/resta e próxima parcela;
+  compartilha quando o aparelho suporta, senão baixa o PNG. Nada é enviado
+  automaticamente.
+- **Exportação/backup:** Relatórios baixa Excel completo `.xlsx` (Resumo,
+  Clientes, Carnês, Parcelas, Pagamentos), PDF completo, CSVs individuais
+  e backup JSON da conta para restauração futura (sem senha/códigos).
+  Modo leitura expirado continua podendo consultar, gerar recibo,
+  exportar e gerar códigos de recuperação.
+- Testes: `test/essential-tests.js` (44) dentro do `npm test` completo.
+  Nenhuma variável nova é obrigatória para este pacote.

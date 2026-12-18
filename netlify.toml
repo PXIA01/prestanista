@@ -1,10 +1,10 @@
 # Prestanista na Netlify (plano gratuito, sem cartão).
 # O repositório tem os arquivos achatados na raiz; o build copia SOMENTE os
-# 4 estáticos públicos para dist/ — server.js, package.json etc. nunca são
+# estáticos públicos (interface/PWA) para dist/ — server.js, package.json etc. nunca são
 # publicados como arquivo estático. A API roda em Netlify Functions e os
 # dados ficam no Postgres do Neon (DATABASE_URL nas variáveis da Netlify).
 [build]
-  command = "mkdir -p dist && (cp index.html app.js styles.css manifest.webmanifest og-image.png dist/ 2>/dev/null || cp public/index.html public/app.js public/styles.css public/manifest.webmanifest public/og-image.png dist/)"
+  command = "mkdir -p dist && (cp index.html app.js styles.css manifest.webmanifest og-image.png service-worker.js icon-192.png icon-512.png dist/ 2>/dev/null || cp public/index.html public/app.js public/styles.css public/manifest.webmanifest public/og-image.png public/service-worker.js public/icon-192.png public/icon-512.png dist/)"
   publish = "dist"
   functions = "netlify/functions"
 
@@ -35,4 +35,4 @@
     X-Content-Type-Options = "nosniff"
     X-Frame-Options = "DENY"
     Referrer-Policy = "same-origin"
-    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'"

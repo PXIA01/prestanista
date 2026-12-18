@@ -35,3 +35,4 @@ table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:9px 6px;b
 @media(min-width:700px){.grid{grid-template-columns:repeat(4,1fr)}.wrap{padding-top:22px}}
 
 .qrbox{text-align:center;background:#fff;border:2px solid #dce6dc;border-radius:16px;padding:14px;margin:12px 0}.qrbox svg{width:min(260px,80vw);height:auto}
+@media print{.nav,.top,#toast{display:none!important}.wrap{padding:0}.card{box-shadow:none;break-inside:avoid}}

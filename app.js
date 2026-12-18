@@ -10,6 +10,19 @@ let followupPkg = null;
 let followupForm = { kind: '', manualText: '', offer: '', validUntil: '', includePix: false, customAmount: '' };
 let authMode = 'login';
 let checkoutState = { status: '', message: '', plan: '' };
+let recoveryCodesOnce = null;
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  if (state) render();
+});
+window.addEventListener('appinstalled', () => { deferredInstallPrompt = null; toast('Prestanista instalado! 🎉'); if (state) render(); });
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/service-worker.js').catch(() => {}));
+}
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+const isIos = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
 
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const brl = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -67,6 +80,102 @@ function chargeMessage(sale) {
 function receiptText(sale, payment) {
   const c = clientOf(sale);
   return `RECIBO — ${state.user.settings.businessName}\nRecebi de ${c.name} o valor de ${brl(payment.amountCents)} (${payment.method}) em ${fmtDate(payment.date)}, referente a ${sale.item}.\nSaldo restante do carnê: ${brl(sale.remainingCents)}.\n${state.user.settings.ownerName}`;
+}
+function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight, maxLines = 3) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const lines = []; let line = '';
+  for (const word of words) {
+    const test = line ? line + ' ' + word : word;
+    if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = word; }
+    else line = test;
+    if (lines.length === maxLines) break;
+  }
+  if (line && lines.length < maxLines) lines.push(line);
+  lines.forEach((l, i) => ctx.fillText(l, x, y + i * lineHeight));
+  return y + lines.length * lineHeight;
+}
+async function receiptBlob(receipt) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1080; canvas.height = 1350;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, 1350);
+  grad.addColorStop(0, '#14532d'); grad.addColorStop(0.42, '#166534'); grad.addColorStop(0.43, '#ffffff'); grad.addColorStop(1, '#f4f7f4');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, 1080, 1350);
+  ctx.fillStyle = '#bef264'; ctx.beginPath(); ctx.arc(930, 130, 170, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff'; ctx.font = '700 42px system-ui, Arial'; ctx.fillText('RECIBO DE PAGAMENTO', 70, 105);
+  let y = 205; ctx.font = '800 72px system-ui, Arial';
+  y = wrapCanvasText(ctx, receipt.businessName, 70, y, 900, 82, 2);
+  ctx.font = '400 38px system-ui, Arial'; ctx.fillStyle = '#dcfce7';
+  ctx.fillText('Responsável: ' + receipt.ownerName, 70, y + 25);
+  ctx.fillStyle = '#17251b'; ctx.font = '400 40px system-ui, Arial';
+  ctx.fillText('Recebi de', 70, 650);
+  ctx.font = '800 58px system-ui, Arial';
+  y = wrapCanvasText(ctx, receipt.clientName, 70, 725, 940, 68, 2);
+  ctx.font = '400 40px system-ui, Arial'; ctx.fillStyle = '#46604d';
+  y = wrapCanvasText(ctx, receipt.item, 70, y + 35, 940, 50, 2);
+  ctx.fillStyle = '#14532d'; ctx.font = '800 104px system-ui, Arial';
+  ctx.fillText(receipt.amountText, 70, y + 130);
+  ctx.fillStyle = '#17251b'; ctx.font = '400 40px system-ui, Arial';
+  let yy = y + 205;
+  ctx.fillText(`${receipt.method} · ${receipt.dateText}`, 70, yy); yy += 78;
+  ctx.strokeStyle = '#c8d8ca'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(70, yy - 38); ctx.lineTo(1010, yy - 38); ctx.stroke();
+  const rows = [
+    ['Total do carnê', receipt.totalText],
+    ['Pago até agora', receipt.paidText],
+    ['Saldo restante', receipt.remainingText],
+    receipt.nextInstallment
+      ? [`Próxima parcela ${receipt.nextInstallment.n}/${receipt.nextInstallment.count}`, `${receipt.nextInstallment.amountText} · ${receipt.nextInstallment.dueDateText}`]
+      : ['Situação', 'Carnê quitado 🎉'],
+  ];
+  for (const [label, value] of rows) {
+    ctx.fillStyle = '#5b6b5f'; ctx.font = '400 36px system-ui, Arial'; ctx.fillText(label, 70, yy);
+    ctx.fillStyle = '#17251b'; ctx.font = '800 40px system-ui, Arial';
+    const w = ctx.measureText(value).width; ctx.fillText(value, 1010 - w, yy);
+    yy += 72;
+  }
+  ctx.fillStyle = '#5b6b5f'; ctx.font = '400 32px system-ui, Arial';
+  ctx.fillText('Gerado pelo Prestanista · prestanista.netlify.app', 70, 1285);
+  return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Não foi possível gerar o recibo.')), 'image/png'));
+}
+async function shareReceipt(paymentId) {
+  try {
+    const data = await api('/api/receipts/' + paymentId);
+    const blob = await receiptBlob(data.receipt);
+    const file = new File([blob], 'prestanista-recibo.png', { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'Recibo Prestanista', text: `Recibo de ${data.receipt.amountText} — ${data.receipt.businessName}` });
+      toast('Recibo compartilhado!');
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'prestanista-recibo.png'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    toast('Recibo baixado! Envie a imagem no WhatsApp.');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    toast(e.message || 'Não foi possível gerar o recibo.');
+  }
+}
+function recoveryCodesBanner() {
+  if (!recoveryCodesOnce || !recoveryCodesOnce.length) return '';
+  return `<section class="card" style="border-color:#f59e0b;background:#fffbeb">
+    <h2>🔐 Guarde seus códigos de recuperação</h2>
+    <p>Estes códigos aparecem <strong>uma única vez</strong>. Guarde em lugar seguro (gerenciador de senhas ou papel guardado). Cada código funciona uma vez para criar nova senha se você esquecer a atual. Gerar novos códigos invalida estes.</p>
+    <textarea id="recovery-codes-once" readonly style="min-height:170px;font-family:monospace">${esc(recoveryCodesOnce.join('\n'))}</textarea>
+    <div class="row"><button class="btn" type="button" id="copy-recovery-codes">Copiar códigos</button>
+    <button class="btn secondary" type="button" id="download-recovery-codes">Baixar arquivo</button>
+    <button class="btn ghost" type="button" id="dismiss-recovery-codes">Já guardei</button></div>
+  </section>`;
+}
+function installCard() {
+  if (isStandalone()) return `<section class="card"><h2>📱 Aplicativo instalado</h2><p class="muted">Você já está usando o Prestanista como aplicativo neste aparelho.</p></section>`;
+  const instructions = isIos()
+    ? 'No iPhone/iPad: toque em <strong>Compartilhar</strong> no Safari e depois em <strong>Adicionar à Tela de Início</strong>.'
+    : 'No Android: toque no menu <strong>⋮</strong> do Chrome e em <strong>Instalar aplicativo</strong> ou <strong>Adicionar à tela inicial</strong>.';
+  return `<section class="card"><h2>📱 Instalar aplicativo</h2>
+    <p>Instale o Prestanista na tela inicial para abrir rápido, em tela cheia, como aplicativo.</p>
+    ${deferredInstallPrompt ? '<p><button class="btn" type="button" id="install-app">Instalar aplicativo</button></p>' : ''}
+    <p class="small muted">${instructions}</p></section>`;
 }
 async function copyText(text, msg) {
   try { await navigator.clipboard.writeText(text); toast(msg || 'Copiado!'); }
@@ -151,7 +260,40 @@ function followupPanel() {
 }
 
 // ---------------- telas ----------------
-function renderAuth(error = '') {
+function renderAuth(error = '', notice = '') {
+  if (authMode === 'forgot') {
+    app.innerHTML = `<main class="auth"><section class="card">
+      <h1>Prestanista</h1>
+      <h2>Esqueci minha senha</h2>
+      <p class="muted">Use um dos códigos de recuperação guardados ao criar a conta ou gerados nos Ajustes. Cada código funciona uma única vez.</p>
+      ${error ? `<div class="error">${esc(error)}</div>` : ''}
+      ${notice ? `<div class="card" style="background:#f0fdf4;border-color:#86c79a"><strong>${esc(notice)}</strong></div>` : ''}
+      <form id="forgot-form">
+        <label for="forgot-email">E-mail da conta</label>
+        <input id="forgot-email" type="email" required maxlength="160" autocomplete="email" placeholder="voce@email.com">
+        <label for="forgot-code">Código de recuperação</label>
+        <input id="forgot-code" required maxlength="40" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase">
+        <label for="forgot-password">Nova senha</label>
+        <input id="forgot-password" type="password" required minlength="8" autocomplete="new-password" placeholder="Mínimo de 8 caracteres">
+        <p><button class="btn" type="submit">Redefinir senha</button></p>
+      </form>
+      <button class="btn ghost" type="button" data-auth="login">Voltar para entrar</button>
+      <p class="small muted">Sem código guardado? Chame o suporte no WhatsApp (92) 98600-1217. Por segurança, a recuperação automática é só com código.</p>
+    </section></main>`;
+    app.querySelectorAll('[data-auth]').forEach((b) => b.onclick = () => { authMode = b.dataset.auth; renderAuth(); });
+    document.getElementById('forgot-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const data = await api('/api/auth/reset-password', { method: 'POST', body: JSON.stringify({
+          email: document.getElementById('forgot-email').value,
+          code: document.getElementById('forgot-code').value,
+          newPassword: document.getElementById('forgot-password').value,
+        }) });
+        authMode = 'login'; renderAuth('', data.message || 'Senha redefinida. Faça login com a nova senha.');
+      } catch (err) { renderAuth(err.message); }
+    };
+    return;
+  }
   app.innerHTML = `<main class="auth"><section class="card">
     <h1>Prestanista</h1>
     <p class="muted">O carnê digital de quem vende no crediário. Clientes, parcelas, pagamentos e cobranças — sem cartão de papel e sem bagunça.</p>
@@ -161,6 +303,7 @@ function renderAuth(error = '') {
       <button type="button" data-auth="register" class="${authMode === 'register' ? 'active' : ''}">Criar conta</button>
     </div>
     ${error ? `<div class="error">${esc(error)}</div>` : ''}
+    ${notice ? `<div class="card" style="background:#f0fdf4;border-color:#86c79a"><strong>${esc(notice)}</strong></div>` : ''}
     <form id="auth-form">
       ${authMode === 'register' ? `
       <label for="businessName">Nome do crediário / negócio</label>
@@ -172,8 +315,10 @@ function renderAuth(error = '') {
       <label for="password">Senha</label>
       <input id="password" type="password" required minlength="8" placeholder="Mínimo de 8 caracteres" autocomplete="${authMode === 'register' ? 'new-password' : 'current-password'}">
       <p><button class="btn" type="submit">${authMode === 'register' ? 'Começar 7 dias grátis' : 'Entrar no Prestanista'}</button></p>
-      <p class="small muted">Cada conta vê somente os próprios clientes e carnês. Guarde sua senha: nesta versão de teste ainda não há recuperação de senha por e-mail.</p>
-    </form></section></main>`;
+      <p class="small muted">Cada conta vê somente os próprios clientes e carnês. Ao criar a conta, você recebe códigos de recuperação para guardar em lugar seguro.</p>
+    </form>
+    ${authMode === 'login' ? '<button class="btn ghost" type="button" data-auth="forgot">Esqueci minha senha</button>' : ''}
+    </section></main>`;
   app.querySelectorAll('[data-auth]').forEach((b) => b.onclick = () => { authMode = b.dataset.auth; renderAuth(); });
   document.getElementById('auth-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -183,7 +328,8 @@ function renderAuth(error = '') {
       body.ownerName = document.getElementById('ownerName').value;
     }
     try {
-      await api('/api/auth/' + authMode, { method: 'POST', body: JSON.stringify(body) });
+      const data = await api('/api/auth/' + authMode, { method: 'POST', body: JSON.stringify(body) });
+      if (Array.isArray(data.recoveryCodes) && data.recoveryCodes.length) recoveryCodesOnce = data.recoveryCodes;
       await loadState(); view = 'inicio'; render();
       toast(authMode === 'register' ? 'Conta criada. Bem-vindo ao Prestanista!' : 'Bem-vindo de volta!');
     } catch (err) { renderAuth(err.message); }
@@ -332,7 +478,8 @@ function viewCarne(sale) {
     ${sale.payments.length ? sale.payments.slice().reverse().map((p) => `<article class="item">
       <strong>${brl(p.amountCents)}</strong> · ${esc(p.method)} · ${fmtDate(p.date)} ${p.note ? '· ' + esc(p.note) : ''}
       <div class="row" style="margin-top:8px">
-        <button class="btn secondary smallbtn" type="button" data-receipt="${p.id}">Copiar recibo</button>
+        <button class="btn smallbtn" type="button" data-receipt-image="${p.id}">Recibo imagem</button>
+        <button class="btn secondary smallbtn" type="button" data-receipt="${p.id}">Copiar texto</button>
         ${canWrite() ? `<button class="btn ghost smallbtn" type="button" data-void="${p.id}">Estornar</button>` : ''}
       </div></article>`).join('') : '<p class="muted">Nenhum pagamento ainda.</p>'}
     ${state.payments.filter((p) => p.saleId === sale.id && p.voided).map((p) => `<p class="small muted"><s>${brl(p.amountCents)} · ${fmtDate(p.date)}</s> (estornado)</p>`).join('')}
@@ -375,11 +522,16 @@ function viewRelatorios() {
     <p><button class="btn" type="submit">Ver período</button></p></form>
     <div id="report-out"><p class="muted">Escolha o período para ver recebido, a receber e atrasados por cliente.</p></div>
   </section>
-  <section class="card"><h2>Exportar (CSV / Excel)</h2>
-    <p class="row"><a class="btn secondary" href="/api/export/clientes.csv">Clientes</a>
-    <a class="btn secondary" href="/api/export/carnes.csv">Carnês</a>
-    <a class="btn secondary" href="/api/export/pagamentos.csv">Pagamentos</a></p>
-    <p class="small muted">Baixe de tempos em tempos como cópia de segurança dos seus dados.</p></section>`;
+  <section class="card"><h2>Exportar e backup</h2>
+    <p><a class="btn" href="/api/export/completo.xlsx">Baixar Excel completo (.xlsx)</a></p>
+    <p class="row"><a class="btn secondary" href="/api/export/completo.pdf">PDF completo</a>
+    <a class="btn secondary" href="/api/export/backup.json">Backup JSON</a></p>
+    <p class="row"><a class="btn ghost" href="/api/export/clientes.csv">Clientes CSV</a>
+    <a class="btn ghost" href="/api/export/carnes.csv">Carnês CSV</a></p>
+    <p class="row"><a class="btn ghost" href="/api/export/parcelas.csv">Parcelas CSV</a>
+    <a class="btn ghost" href="/api/export/pagamentos.csv">Pagamentos CSV</a>
+    <a class="btn ghost" href="/api/export/resumo.csv">Resumo CSV</a></p>
+    <p class="small muted">O Excel/PDF traz resumo, clientes, carnês, parcelas e pagamentos. O backup JSON é a cópia completa da conta para restauração futura: guarde em lugar seguro, pois contém dados dos seus clientes. Exportar continua liberado mesmo com teste/plano vencido.</p></section>`;
 }
 
 function viewAjustes() {
@@ -401,12 +553,22 @@ function viewAjustes() {
     <p class="small muted">Use {cliente}, {objeto}, {parcela}, {valor}, {vencimento}, {saldo}, {pix}, {credor}, {responsavel}, {oferta} e {validade} — o Prestanista troca pelos dados de cada carnê. Na mensagem manual você também pode digitar seu próprio texto com essas variáveis.</p>
     ${canWrite() ? '<p><button class="btn" type="submit">Salvar ajustes</button></p>' : '<p class="muted">Modo leitura: salvar ajustes só com plano ativo.</p>'}</form></section>
   ${subscriptionBanner()}
+  ${installCard()}
+  <section class="card"><h2>🔐 Códigos de recuperação de senha</h2>
+    <p>Você tem <strong>${state.user.recoveryCodesRemaining ?? 0}</strong> código(s) válido(s)${state.user.recoveryCodesGeneratedAt ? ' · gerados em ' + fmtDateTime(state.user.recoveryCodesGeneratedAt) : ''}.</p>
+    <p class="small muted">Se esquecer a senha, use um código na tela “Esqueci minha senha”. Gerar novos códigos mostra a lista uma única vez e invalida todos os antigos. Guarde em gerenciador de senhas ou papel em lugar seguro — nunca envie para clientes.</p>
+    <form id="recovery-form">
+      <label>Senha atual para gerar novos códigos</label>
+      <input id="recovery-current-password" type="password" required autocomplete="current-password" placeholder="Sua senha atual">
+      <p><button class="btn secondary" type="submit">Gerar novos códigos</button></p>
+    </form>
+  </section>
   <section class="card"><h2>Dados de exemplo</h2>
     ${hasExamples ? '<p>Os exemplos estão carregados (marcados como “exemplo”).</p><button class="btn danger" type="button" id="clear-examples">Apagar exemplos e começar do zero</button>'
       : '<p class="muted">Nenhum exemplo carregado. Sua conta está só com dados reais.</p><button class="btn secondary" type="button" id="load-examples">Carregar dados de exemplo</button>'}
   </section>
   <section class="card"><h2>Conta</h2>
-    <p>${esc(state.user.email)}<br><span class="small muted">Versão de teste: ainda não há recuperação de senha por e-mail. Guarde sua senha.</span></p>
+    <p>${esc(state.user.email)}<br><span class="small muted">Recuperação de senha por códigos de uso único guardados por você. Não prometemos recuperação por e-mail nesta versão.</span></p>
     <button class="btn ghost" type="button" id="logout">Sair da conta</button></section>`;
 }
 
@@ -456,7 +618,7 @@ function render() {
   else if (view === 'relatorios') body = viewRelatorios();
   else if (view === 'planos') body = viewPlanos();
   else if (view === 'ajustes') body = viewAjustes();
-  app.innerHTML = header() + `<main class="wrap">${view === 'planos' ? '' : subscriptionBanner()}${body}</main>` + nav();
+  app.innerHTML = header() + `<main class="wrap">${recoveryCodesBanner()}${view === 'planos' ? '' : subscriptionBanner()}${body}</main>` + nav();
   bind();
   window.scrollTo(0, 0);
 }
@@ -613,8 +775,8 @@ function bind() {
       const data = await api(`/api/sales/${selectedSaleId}/payments`, { method: 'POST', body: JSON.stringify(body) });
       await loadState(); render();
       toast('Pagamento registrado! Resta ' + brl(data.sale.remainingCents) + '.');
-      if (confirm('Pagamento registrado. Copiar o recibo para enviar ao cliente?')) {
-        copyText(receiptText(saleOf(selectedSaleId), data.payment), 'Recibo copiado!');
+      if (confirm('Pagamento registrado. Gerar o recibo em imagem para enviar ao cliente no WhatsApp?')) {
+        shareReceipt(data.payment.id);
       }
     } catch (err) { toast(err.message); }
   };
@@ -624,6 +786,35 @@ function bind() {
     const sale = saleOf(selectedSaleId); const p = sale.payments.find((x) => x.id === b.dataset.receipt);
     if (p) copyText(receiptText(sale, p), 'Recibo copiado!');
   });
+  app.querySelectorAll('[data-receipt-image]').forEach((b) => b.onclick = () => shareReceipt(b.dataset.receiptImage));
+  const copyRecovery = document.getElementById('copy-recovery-codes');
+  if (copyRecovery) copyRecovery.onclick = () => copyText(recoveryCodesOnce.join('\n'), 'Códigos copiados! Guarde em lugar seguro.');
+  const downloadRecovery = document.getElementById('download-recovery-codes');
+  if (downloadRecovery) downloadRecovery.onclick = () => {
+    const blob = new Blob(['Prestanista — códigos de recuperação de senha\nConta: ' + state.user.email + '\nGuarde em lugar seguro. Cada código funciona uma vez.\n\n' + recoveryCodesOnce.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prestanista-codigos-recuperacao.txt'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000); toast('Arquivo de códigos baixado!');
+  };
+  const dismissRecovery = document.getElementById('dismiss-recovery-codes');
+  if (dismissRecovery) dismissRecovery.onclick = () => { recoveryCodesOnce = null; render(); };
+  const installBtn = document.getElementById('install-app');
+  if (installBtn) installBtn.onclick = async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const choice = await deferredInstallPrompt.userChoice.catch(() => null);
+    if (choice && choice.outcome === 'accepted') deferredInstallPrompt = null;
+    render();
+  };
+  const recoveryForm = document.getElementById('recovery-form');
+  if (recoveryForm) recoveryForm.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!confirm('Gerar novos códigos invalida os antigos. Continuar?')) return;
+    try {
+      const data = await api('/api/auth/recovery-codes', { method: 'POST', body: JSON.stringify({ currentPassword: document.getElementById('recovery-current-password').value }) });
+      recoveryCodesOnce = data.recoveryCodes;
+      await loadState(); render(); window.scrollTo(0, 0); toast('Novos códigos gerados. Guarde agora!');
+    } catch (err) { toast(err.message); }
+  };
   app.querySelectorAll('[data-void]').forEach((b) => b.onclick = async () => {
     if (!confirm('Estornar este pagamento? O saldo do carnê volta a subir.')) return;
     try { await api('/api/payments/' + b.dataset.void + '/void', { method: 'POST', body: '{}' }); await refresh('Pagamento estornado.'); } catch (e) { toast(e.message); }
