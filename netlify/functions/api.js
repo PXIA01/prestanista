@@ -53,7 +53,7 @@ function createHandler({ pool = null, databaseUrl } = {}) {
       headers: result.headers,
       multiValueHeaders: result.multiValueHeaders,
       body: result.body,
-      isBase64Encoded: false,
+      isBase64Encoded: Boolean(result.isBase64Encoded),
     };
   };
 }
