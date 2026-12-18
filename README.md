@@ -397,3 +397,29 @@ registra pagamento (`402`). API isolada por conta:
 `DELETE /api/route/visits/:id`, `PUT /api/route/order`,
 `GET /api/route/export.txt|pdf`. Testes em `test/route-tests.js`.
 Nenhuma variável nova.
+
+## Score de cliente bom pagador (17/12/2026, local, aguardando deploy)
+
+Score **0–100 por cliente**, calculado só do histórico da própria conta:
+pontualidade das parcelas, dias de atraso, parcelas quitadas, pagamentos
+antecipados/em dia, atraso atual e severidade, promessas da rota
+cumpridas/quebradas, tempo de relacionamento e volume já recebido (com
+teto, para não premiar só valor alto). Cliente sem parcela quitada ou
+vencida aparece como **“Novo, sem histórico”**, sem nota inventada.
+Faixas: **Excelente** (90+), **Bom** (75–89), **Atenção** (55–74),
+**Risco** (abaixo de 55) e **Novo**. Cada score traz fatores em linguagem
+simples, por exemplo “12 parcela(s) em dia. Nenhuma parcela vencida agora.”
+Estorno recalcula; parcela parcial vencida pesa; quitada com atraso continua
+no histórico. Nunca usa dado externo, nunca compartilha score entre contas
+e **nunca bloqueia venda automaticamente**.
+
+O selo aparece na lista de clientes (com filtro por faixa e ordenação por
+score), na ficha do cliente, no carnê, nas cobranças/follow-up, na rota do
+dia e na nova venda ao escolher o cliente. Relatórios mostram ranking de
+**melhores pagadores** e **clientes em risco/atenção**. Na nova venda há
+sugestão opcional e editável de limite/entrada pelo histórico, com aviso de
+que não é análise de crédito oficial; a sugestão editada e o score no ato da
+venda ficam guardados no carnê, sem impedir a venda. Excel/PDF/CSV de
+clientes e backup JSON incluem score, faixa, fatores e sugestão; PDF/backup
+também trazem rankings. Modo leitura expirado consulta e exporta o score.
+Testes em `test/score-tests.js`. Nenhuma variável nova.

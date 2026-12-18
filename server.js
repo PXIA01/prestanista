@@ -697,6 +697,7 @@ function followupItem(user, client, sale, type, today) {
     lastFollowupAt: last ? new Date(last.createdAt).toISOString() : null,
     lastFollowupId: last ? last.id : null,
     remindedToday: Boolean(last && last.date === today),
+    clientScore: clientScore(user.id, client, today),
   };
 }
 function oldClients(user, today) {
@@ -737,6 +738,170 @@ function followupQueues(user, today = todayTZ()) {
   return queues;
 }
 
+
+// ---------- score de cliente bom pagador ----------
+// Calculado só do histórico desta conta (parcelas, pagamentos, promessas da
+// rota). Sem dado externo, sem compartilhar entre contas e sem bloquear
+// venda: é uma sugestão explicada para o prestamista decidir.
+const SCORE_BANDS = ['Excelente', 'Bom', 'Atenção', 'Risco', 'Novo'];
+function scoreBandFor(score) {
+  if (score == null) return 'Novo';
+  if (score >= 90) return 'Excelente';
+  if (score >= 75) return 'Bom';
+  if (score >= 55) return 'Atenção';
+  return 'Risco';
+}
+function installmentCompletionDates(sale) {
+  const payments = db.payments
+    .filter((pay) => pay.saleId === sale.id && pay.userId === sale.userId && !pay.voided)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt);
+  const dates = new Map();
+  let cumulative = 0, threshold = 0, idx = 0;
+  const thresholds = sale.installments.map((inst) => (threshold += inst.amountCents));
+  for (const pay of payments) {
+    cumulative += pay.amountCents;
+    while (idx < thresholds.length && cumulative >= thresholds[idx]) {
+      dates.set(sale.installments[idx].n, pay.date);
+      idx++;
+    }
+  }
+  return dates;
+}
+function scoreSuggestion(band, metrics) {
+  const base = metrics.largestSettledSaleCents || metrics.averageSaleCents || metrics.largestSaleCents || 0;
+  const round10 = (cents) => Math.max(0, Math.round(cents / 1000) * 1000);
+  const byBand = {
+    Excelente: { factor: 1.5, downPaymentPercent: 0, text: 'Histórico forte: pode vender com entrada baixa ou sem entrada, se couber no seu caixa.' },
+    Bom: { factor: 1, downPaymentPercent: 10, text: 'Bom histórico: entrada pequena já protege a venda.' },
+    'Atenção': { factor: 0.7, downPaymentPercent: 25, text: 'Venda com cautela: peça entrada maior e parcela que caiba no bolso do cliente.' },
+    Risco: { factor: 0.3, downPaymentPercent: 50, text: 'Regularize o atraso antes de novo crediário; se vender, entrada alta e valor pequeno.' },
+    Novo: { factor: 0, downPaymentPercent: 30, text: 'Sem histórico aqui: comece com venda pequena e entrada, para conhecer o cliente.' },
+  };
+  const cfg = byBand[band] || byBand.Novo;
+  return {
+    suggestedLimitCents: band === 'Novo' || !base ? null : round10(base * cfg.factor),
+    suggestedDownPaymentPercent: cfg.downPaymentPercent,
+    text: cfg.text,
+    disclaimer: 'Sugestão pelo histórico nesta conta, não é análise de crédito oficial. Você pode editar ou ignorar; o Prestanista não bloqueia a venda.',
+  };
+}
+function clientScore(userId, client, today = todayTZ()) {
+  const rawSales = db.sales.filter((sale) => sale.userId === userId && sale.clientId === client.id);
+  const sales = rawSales.map((sale) => enrichSale(sale, today));
+  let completed = 0, onTime = 0, early = 0, lateCompleted = 0, lateDaysTotal = 0, maxLateDays = 0;
+  let openOverdue = 0, partialOverdue = 0, currentOverdueCents = 0, maxCurrentLateDays = 0;
+  let weighted = 0, resolved = 0, paidCents = 0;
+  for (const sale of sales) {
+    paidCents += sale.downPaymentCents + sale.paidCents;
+    const completion = installmentCompletionDates(sale);
+    for (const inst of sale.installments) {
+      const doneDate = completion.get(inst.n) || null;
+      if (doneDate) {
+        completed++; resolved++;
+        const diff = daysBetween(inst.dueDate, doneDate); // >0 atrasou, <0 antecipou
+        if (diff <= 0) { onTime++; if (diff < 0) early++; weighted += 1; }
+        else {
+          lateCompleted++; lateDaysTotal += diff; maxLateDays = Math.max(maxLateDays, diff);
+          weighted += diff <= 7 ? 0.75 : diff <= 30 ? 0.45 : 0.15;
+        }
+      } else if (inst.dueDate < today && inst.remainingCents > 0) {
+        openOverdue++; resolved++;
+        if (inst.paidCents > 0) partialOverdue++;
+        currentOverdueCents += inst.remainingCents;
+        maxCurrentLateDays = Math.max(maxCurrentLateDays, daysBetween(inst.dueDate, today));
+        weighted += (inst.amountCents ? inst.paidCents / inst.amountCents : 0) * 0.25;
+      }
+    }
+  }
+  const saleIds = new Set(rawSales.map((sale) => sale.id));
+  let promisesKept = 0, promisesBroken = 0;
+  for (const visit of db.routeVisits.filter((v) => v.userId === userId && v.clientId === client.id && v.status === 'prometeu' && v.promiseDate && v.promiseDate < today)) {
+    const kept = db.payments.some((pay) => pay.userId === userId && !pay.voided && saleIds.has(pay.saleId)
+      && pay.saleId === visit.saleId && pay.date >= visit.date && pay.date <= visit.promiseDate);
+    if (kept) promisesKept++; else promisesBroken++;
+  }
+  const firstSeen = Math.min(client.createdAt || Date.now(), ...rawSales.map((sale) => sale.createdAt || Date.now()));
+  const relationshipDays = Math.max(0, daysBetween(todayTZ(new Date(firstSeen)), today));
+  const settledSales = sales.filter((sale) => sale.remainingCents === 0);
+  const metrics = {
+    salesCount: sales.length,
+    settledSalesCount: settledSales.length,
+    completedInstallments: completed,
+    onTimeInstallments: onTime,
+    earlyInstallments: early,
+    lateCompletedInstallments: lateCompleted,
+    averageLateDays: lateCompleted ? Math.round((lateDaysTotal / lateCompleted) * 10) / 10 : 0,
+    maxLateDays,
+    openOverdueInstallments: openOverdue,
+    partialOverdueInstallments: partialOverdue,
+    currentOverdueCents,
+    maxCurrentLateDays,
+    promisesKept,
+    promisesBroken,
+    relationshipDays,
+    paidCents,
+    largestSettledSaleCents: settledSales.reduce((m, sale) => Math.max(m, sale.totalCents), 0),
+    largestSaleCents: sales.reduce((m, sale) => Math.max(m, sale.totalCents), 0),
+    averageSaleCents: sales.length ? Math.round(sales.reduce((a, sale) => a + sale.totalCents, 0) / sales.length) : 0,
+    debtCents: sales.reduce((a, sale) => a + sale.remainingCents, 0),
+  };
+  const factors = [];
+  if (!resolved) {
+    factors.push('Novo, sem histórico: nenhuma parcela quitada ou vencida ainda nesta conta.');
+    if (sales.length) factors.push(`${sales.length} carnê(s) em andamento, ainda sem vencimento avaliado.`);
+    return {
+      score: null, band: 'Novo', label: 'Novo, sem histórico', factors,
+      summary: factors.join(' '), metrics, suggestion: scoreSuggestion('Novo', metrics),
+    };
+  }
+  if (onTime) factors.push(`${onTime} parcela(s) em dia${early ? ` (${early} antecipada(s))` : ''}.`);
+  if (lateCompleted) factors.push(`${lateCompleted} parcela(s) quitada(s) com atraso (média de ${metrics.averageLateDays} dia(s), pior ${maxLateDays} dia(s)).`);
+  if (openOverdue) factors.push(`${openOverdue} parcela(s) vencida(s) agora, ${brlText(currentOverdueCents)} em atraso, pior com ${maxCurrentLateDays} dia(s)${partialOverdue ? ` (${partialOverdue} paga(s) parcialmente)` : ''}.`);
+  else factors.push('Nenhuma parcela vencida agora.');
+  if (promisesKept || promisesBroken) factors.push(`Promessas de pagamento: ${promisesKept} cumprida(s), ${promisesBroken} quebrada(s).`);
+  if (relationshipDays >= 30) factors.push(`Cliente há ${relationshipDays} dia(s) nesta conta.`);
+  if (paidCents > 0) factors.push(`${brlText(paidCents)} já recebido(s) deste cliente.`);
+  const punctuality = resolved ? (weighted / resolved) * 45 : 0;
+  let current = 25;
+  if (openOverdue) {
+    const overdueRatio = metrics.debtCents ? currentOverdueCents / metrics.debtCents : 1;
+    current = Math.max(0, 25 - Math.min(25, 6 + Math.min(10, maxCurrentLateDays / 3) + Math.min(6, (openOverdue - 1) * 2) + overdueRatio * 3));
+  }
+  const history = (completed >= 12 ? 8 : completed >= 6 ? 6 : completed >= 3 ? 4 : completed >= 1 ? 2 : 0)
+    + (relationshipDays >= 365 ? 4 : relationshipDays >= 180 ? 3 : relationshipDays >= 90 ? 2 : relationshipDays >= 30 ? 1 : 0)
+    + (paidCents >= 500000 ? 3 : paidCents >= 200000 ? 2 : paidCents >= 50000 ? 1 : 0);
+  const promisesTotal = promisesKept + promisesBroken;
+  const promisePoints = promisesTotal ? (promisesKept / promisesTotal) * 10 : 10;
+  const consistency = lateCompleted || openOverdue ? Math.max(0, 5 - lateCompleted - openOverdue) : 5;
+  let score = Math.round(Math.max(0, Math.min(100, punctuality + current + history + promisePoints + consistency)));
+  if (completed < 3) score = Math.min(score, 89); // Excelente pede histórico mínimo
+  if (maxCurrentLateDays > 30) score = Math.min(score, 49);
+  else if (maxCurrentLateDays > 7) score = Math.min(score, 74);
+  if (promisesBroken >= 2) score = Math.min(score, 54);
+  const band = scoreBandFor(score);
+  return {
+    score, band, label: `${band} · ${score}/100`, factors,
+    summary: factors.join(' '), metrics, suggestion: scoreSuggestion(band, metrics),
+  };
+}
+function clientScores(user, today = todayTZ()) {
+  return new Map(db.clients.filter((c) => c.userId === user.id).map((c) => [c.id, clientScore(user.id, c, today)]));
+}
+function scoreRankings(user, today = todayTZ()) {
+  const scores = clientScores(user, today);
+  const rows = db.clients.filter((c) => c.userId === user.id).map((c) => {
+    const score = scores.get(c.id);
+    return { clientId: c.id, name: c.name, neighborhood: c.neighborhood || '', score: score.score, band: score.band, label: score.label, summary: score.summary, debtCents: score.metrics.debtCents, overdueCents: score.metrics.currentOverdueCents };
+  });
+  const scored = rows.filter((r) => r.score != null);
+  return {
+    bestPayers: scored.slice().sort((a, b) => b.score - a.score || b.debtCents - a.debtCents || a.name.localeCompare(b.name, 'pt-BR')).slice(0, 10),
+    riskClients: scored.filter((r) => r.band === 'Risco' || r.band === 'Atenção')
+      .sort((a, b) => a.score - b.score || b.overdueCents - a.overdueCents || a.name.localeCompare(b.name, 'pt-BR')).slice(0, 10),
+    newClients: rows.filter((r) => r.score == null).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')).slice(0, 10),
+  };
+}
+
 // ---------- rota do dia por bairro ----------
 // Cobranças de hoje + atrasadas (amanhã opcional), agrupadas por bairro
 // normalizado (caixa/acentos/espaços não duplicam grupo). Visitas e ordem
@@ -758,6 +923,7 @@ function buildRoute(user, today = todayTZ(), includeTomorrow = false) {
   ensureSettings(user);
   const tomorrow = addDays(today, 1);
   const clientsById = new Map(db.clients.filter((c) => c.userId === user.id).map((c) => [c.id, c]));
+  const scoresById = clientScores(user, today);
   const plan = routePlanFor(user.id, today);
   const neighborhoodOrder = plan && Array.isArray(plan.neighborhoodOrder) ? plan.neighborhoodOrder : [];
   const stopOrder = plan && plan.stopOrder && typeof plan.stopOrder === 'object' ? plan.stopOrder : {};
@@ -784,6 +950,7 @@ function buildRoute(user, today = todayTZ(), includeTomorrow = false) {
       dueDate: due, status, daysLate: status === 'atrasado' ? daysBetween(due, today) : 0,
       amountCents, overdueCents: sale.overdueCents, remainingCents: sale.remainingCents,
       mapUrl: routeMapUrl(client, user.settings.routeCity),
+      clientScore: scoresById.get(client.id),
       visit: visit ? { id: visit.id, status: visit.status, promiseDate: visit.promiseDate || null, note: visit.note || '', createdAt: visit.createdAt } : null,
       done: Boolean(visit),
     };
@@ -843,7 +1010,7 @@ function routeText(user, route) {
     lines.push(`${g.label.toUpperCase()} — ${g.sales} parada(s) · ${brlText(g.totalCents)}`);
     g.stops.forEach((s, i) => {
       const addr = [s.address, s.number].filter(Boolean).join(', ');
-      lines.push(`${i + 1}. ${s.clientName}${addr ? ' — ' + addr : ''} — ${s.item} — parcela ${s.installmentN}/${s.installmentsCount} — ${brlText(s.amountCents)} — vence ${fmtDateBR(s.dueDate)}${s.daysLate ? ` (${s.daysLate} dia(s) de atraso)` : ''}${s.visit ? ' [' + s.visit.status + (s.visit.promiseDate ? ' ' + fmtDateBR(s.visit.promiseDate) : '') + ']' : ''}`);
+      lines.push(`${i + 1}. ${s.clientName} [score: ${s.clientScore ? s.clientScore.label : 'Novo, sem histórico'}]${addr ? ' — ' + addr : ''} — ${s.item} — parcela ${s.installmentN}/${s.installmentsCount} — ${brlText(s.amountCents)} — vence ${fmtDateBR(s.dueDate)}${s.daysLate ? ` (${s.daysLate} dia(s) de atraso)` : ''}${s.visit ? ' [' + s.visit.status + (s.visit.promiseDate ? ' ' + fmtDateBR(s.visit.promiseDate) : '') + ']' : ''}`);
     });
     lines.push('');
   }
@@ -1113,7 +1280,8 @@ function sendDownload(res, filename, contentType, body) {
   res.end(buf);
 }
 function accountExportData(user, today = todayTZ()) {
-  const clients = db.clients.filter((c) => c.userId === user.id);
+  const scoresById = clientScores(user, today);
+  const clients = db.clients.filter((c) => c.userId === user.id).map((c) => ({ ...c, clientScore: scoresById.get(c.id) }));
   const clientsById = new Map(clients.map((c) => [c.id, c]));
   const sales = db.sales.filter((s) => s.userId === user.id).map((s) => enrichSale(s, today));
   const salesById = new Map(sales.map((s) => [s.id, s]));
@@ -1389,7 +1557,7 @@ async function api(req, res, url) {
   if (p === '/api/state' && method === 'GET') {
     const clients = mine(db.clients).map((c) => {
       const sales = mine(db.sales).filter((s) => s.clientId === c.id).map((s) => enrichSale(s, today));
-      return { ...c, debtCents: sales.reduce((sum, s) => sum + s.remainingCents, 0), overdueCents: sales.reduce((sum, s) => sum + s.overdueCents, 0), salesCount: sales.length };
+      return { ...c, debtCents: sales.reduce((sum, s) => sum + s.remainingCents, 0), overdueCents: sales.reduce((sum, s) => sum + s.overdueCents, 0), salesCount: sales.length, clientScore: clientScore(user.id, c, today) };
     });
     const sales = mine(db.sales).map((s) => enrichSale(s, today));
     const payments = mine(db.payments).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
@@ -1422,7 +1590,7 @@ async function api(req, res, url) {
     const v = validateClient(body); if (v.error) return fail(res, 400, v.error);
     const client = { id: id(), userId: user.id, example: false, createdAt: Date.now(), ...v.value };
     db.clients.push(client); await saveDb();
-    return sendJson(res, 201, { ok: true, client });
+    return sendJson(res, 201, { ok: true, client: { ...client, clientScore: clientScore(user.id, client, today) } });
   }
   const clientMatch = p.match(/^\/api\/clients\/([^/]+)$/);
   if (clientMatch && ['PUT', 'DELETE'].includes(method)) {
@@ -1435,7 +1603,7 @@ async function api(req, res, url) {
     }
     const v = validateClient(body); if (v.error) return fail(res, 400, v.error);
     Object.assign(client, v.value); await saveDb();
-    return sendJson(res, 200, { ok: true, client });
+    return sendJson(res, 200, { ok: true, client: { ...client, clientScore: clientScore(user.id, client, today) } });
   }
 
   if (p === '/api/sales' && method === 'POST') {
@@ -1457,7 +1625,11 @@ async function api(req, res, url) {
     if (installmentCents && (!Number.isInteger(installmentCents) || installmentCents <= 0)) return fail(res, 400, 'Valor da parcela inválido.');
     const installments = buildInstallments(totalCents - downPaymentCents, count, installmentCents, firstDueDate, frequency);
     if (!installments) return fail(res, 400, 'A parcela ajustada ficou grande demais para o saldo. Diminua o valor da parcela.');
-    const sale = { id: id(), userId: user.id, clientId: client.id, item, totalCents, downPaymentCents, frequency, firstDueDate, note: str(body.note, 500), example: false, createdAt: Date.now(), installments };
+    const suggestedLimitCents = body.suggestedLimitCents != null || body.suggestedLimit ? centsInput(body.suggestedLimitCents != null ? body.suggestedLimitCents : body.suggestedLimit) : null;
+    const suggestedDownPaymentPercent = body.suggestedDownPaymentPercent != null ? Number(body.suggestedDownPaymentPercent) : null;
+    if (suggestedLimitCents != null && (!Number.isInteger(suggestedLimitCents) || suggestedLimitCents < 0)) return fail(res, 400, 'Limite sugerido inválido.');
+    if (suggestedDownPaymentPercent != null && (!Number.isFinite(suggestedDownPaymentPercent) || suggestedDownPaymentPercent < 0 || suggestedDownPaymentPercent > 100)) return fail(res, 400, 'Entrada sugerida inválida.');
+    const sale = { id: id(), userId: user.id, clientId: client.id, item, totalCents, downPaymentCents, frequency, firstDueDate, note: str(body.note, 500), example: false, createdAt: Date.now(), installments, scoreAtSale: clientScore(user.id, client, today), suggestedLimitCents, suggestedDownPaymentPercent };
     db.sales.push(sale); await saveDb();
     return sendJson(res, 201, { ok: true, sale: enrichSale(sale, today) });
   }
@@ -1639,18 +1811,22 @@ async function api(req, res, url) {
     const sales = mine(db.sales).map((s) => enrichSale(s, today));
     const byClient = mine(db.clients).map((c) => {
       const cs = sales.filter((s) => s.clientId === c.id);
-      return { clientId: c.id, name: c.name, neighborhood: c.neighborhood, debtCents: cs.reduce((a, s) => a + s.remainingCents, 0), overdueCents: cs.reduce((a, s) => a + s.overdueCents, 0) };
+      const score = clientScore(user.id, c, today);
+      return { clientId: c.id, name: c.name, neighborhood: c.neighborhood, debtCents: cs.reduce((a, s) => a + s.remainingCents, 0), overdueCents: cs.reduce((a, s) => a + s.overdueCents, 0), score: score.score, band: score.band, clientScore: score };
     }).filter((c) => c.debtCents > 0).sort((a, b) => b.overdueCents - a.overdueCents);
-    return sendJson(res, 200, { ok: true, from, to, receivedCents: payments.reduce((a, pay) => a + pay.amountCents, 0), paymentsCount: payments.length, receivableCents: sales.reduce((a, s) => a + s.remainingCents, 0), overdueCents: sales.reduce((a, s) => a + s.overdueCents, 0), byClient });
+    return sendJson(res, 200, { ok: true, from, to, receivedCents: payments.reduce((a, pay) => a + pay.amountCents, 0), paymentsCount: payments.length, receivableCents: sales.reduce((a, s) => a + s.remainingCents, 0), overdueCents: sales.reduce((a, s) => a + s.overdueCents, 0), byClient, scoreRankings: scoreRankings(user, today) });
   }
   if (p.startsWith('/api/export/') && method === 'GET') {
     const file = p.split('/').pop();
     const { clients, clientsById, sales, salesById, payments, summary } = accountExportData(user, today);
-    const clientRows = [['Nome', 'WhatsApp', 'Endereço', 'Número', 'Bairro', 'Referência', 'Onde trabalha', 'Observação', 'Saldo devedor (R$)', 'Atrasado (R$)']];
+    const clientRows = [['Nome', 'WhatsApp', 'Endereço', 'Número', 'Bairro', 'Referência', 'Onde trabalha', 'Observação', 'Saldo devedor (R$)', 'Atrasado (R$)', 'Score', 'Faixa', 'Fatores do score', 'Limite sugerido (R$)', 'Entrada sugerida (%)']];
     for (const c of clients) {
       const cs = sales.filter((s) => s.clientId === c.id);
       clientRows.push([c.name, c.whatsapp, c.address, c.number, c.neighborhood, c.reference, c.workplace, c.note,
-        cs.reduce((a, s) => a + s.remainingCents, 0) / 100, cs.reduce((a, s) => a + s.overdueCents, 0) / 100]);
+        cs.reduce((a, s) => a + s.remainingCents, 0) / 100, cs.reduce((a, s) => a + s.overdueCents, 0) / 100,
+        c.clientScore.score == null ? '' : c.clientScore.score, c.clientScore.band, c.clientScore.summary,
+        c.clientScore.suggestion.suggestedLimitCents == null ? '' : c.clientScore.suggestion.suggestedLimitCents / 100,
+        c.clientScore.suggestion.suggestedDownPaymentPercent]);
     }
     const saleRows = [['Cliente', 'Objeto', 'Total (R$)', 'Entrada (R$)', 'Pago (R$)', 'Resta (R$)', 'Atrasado (R$)', 'Status', 'Frequência', 'Primeira parcela', 'Parcelas']];
     for (const s of sales) saleRows.push([clientsById.get(s.clientId)?.name || '', s.item, s.totalCents / 100, s.downPaymentCents / 100,
@@ -1693,7 +1869,11 @@ async function api(req, res, url) {
         `Total vendido: ${money(summary.totalCents)} | Recebido: ${money(summary.receivedCents)}`,
         `A receber: ${money(summary.receivableCents)} | Atrasado: ${money(summary.overdueCents)}`,
         '', 'CLIENTES',
-        ...clients.map((c) => `- ${c.name} | ${c.whatsapp || 'sem WhatsApp'} | ${c.neighborhood || 'sem bairro'}`),
+        ...clients.map((c) => `- ${c.name} | ${c.whatsapp || 'sem WhatsApp'} | ${c.neighborhood || 'sem bairro'} | score ${c.clientScore.label} | ${c.clientScore.summary}`),
+        '', 'MELHORES PAGADORES',
+        ...scoreRankings(user, today).bestPayers.map((r, i) => `${i + 1}. ${r.name} | ${r.label} | resta ${money(r.debtCents)}`),
+        '', 'CLIENTES EM RISCO/ATENCAO',
+        ...scoreRankings(user, today).riskClients.map((r, i) => `${i + 1}. ${r.name} | ${r.label} | atrasado ${money(r.overdueCents)}`),
         '', 'CARNES',
         ...sales.map((s) => `- ${clientsById.get(s.clientId)?.name || ''} | ${s.item} | total ${money(s.totalCents)} | resta ${money(s.remainingCents)} | ${s.status}`),
         '', 'PARCELAS',
@@ -1715,6 +1895,7 @@ async function api(req, res, url) {
         routeVisits: db.routeVisits.filter((v) => v.userId === user.id),
         routePlans: db.routePlans.filter((r) => r.userId === user.id),
         orders: db.orders.filter((o) => o.userId === user.id).map(publicOrder),
+        scoreRankings: scoreRankings(user, today),
         summary,
       };
       return sendDownload(res, 'prestanista-backup.json', 'application/json; charset=utf-8', JSON.stringify(backup, null, 2));
@@ -1928,4 +2109,5 @@ module.exports = {
   infinitePayHandle, publicBaseUrl, publicOrder, confirmOrder, refundOrder,
   generateRecoveryCodes, normalizeRecoveryCode, recoveryCodesRemaining, buildReceipt, buildXlsx, buildPdf, crc32,
   ROUTE_VISIT_STATUSES, normalizeNeighborhood, routeMapUrl, buildRoute, routeText,
+  SCORE_BANDS, scoreBandFor, clientScore, clientScores, scoreRankings,
 };

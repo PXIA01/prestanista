@@ -4,6 +4,7 @@ let state = null; // {user,today,clients,sales,payments}
 let view = 'inicio';
 let selectedSaleId = null;
 let clientSearch = '', saleFilter = 'todos', chargeTab = null;
+let clientScoreFilter = 'todos', clientScoreSort = 'nome', selectedClientId = null;
 let followupData = null; // {leadDays, queues, followups}
 let followupSel = null; // {type, saleId, clientId, clientName}
 let followupPkg = null;
@@ -348,10 +349,37 @@ function nav() {
   const items = [['inicio', '🏠', 'Início'], ['clientes', '👥', 'Clientes'], ['cobrancas', '📣', 'Cobranças'], ['rota', '🗺️', 'Rota'], ['relatorios', '📊', 'Relatórios'], ['planos', '💎', 'Planos'], ['ajustes', '⚙️', 'Ajustes']];
   return `<nav class="nav">${items.map(([v, icon, label]) => `<button type="button" data-view="${v}" class="${view === v ? 'active' : ''}"><span>${icon}</span>${label}</button>`).join('')}</nav>`;
 }
+
+const scoreClass = (score) => !score ? 'score-novo' : 'score-' + String(score.band || 'Novo').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function scoreBadge(score) {
+  if (!score) return '<span class="badge score-novo">Novo, sem histórico</span>';
+  const icon = { Excelente: '⭐', Bom: '✅', 'Atenção': '⚠️', Risco: '🔴', Novo: '🆕' }[score.band] || '•';
+  return `<span class="badge ${scoreClass(score)}" title="${esc(score.summary || '')}">${icon} ${esc(score.label)}</span>`;
+}
+function scoreDetails(score) {
+  if (!score) return '<p class="small muted">Novo, sem histórico nesta conta.</p>';
+  const sug = score.suggestion || {};
+  return `<div class="scorebox ${scoreClass(score)}">
+    <div>${scoreBadge(score)} <strong>Score de bom pagador</strong></div>
+    <ul>${(score.factors || []).map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+    <p class="small"><strong>Sugestão para nova venda:</strong> ${sug.suggestedLimitCents == null ? 'começar pequeno, sem limite calculado' : 'limite sugerido de ' + brl(sug.suggestedLimitCents)} · entrada sugerida de ${esc(sug.suggestedDownPaymentPercent)}%. ${esc(sug.text || '')}</p>
+    <p class="small muted">${esc(sug.disclaimer || 'Sugestão pelo histórico nesta conta, não é análise de crédito oficial.')}</p>
+  </div>`;
+}
+function scoreSuggestionFields(client) {
+  const score = client && client.clientScore;
+  if (!score) return '<p class="small muted" id="sf-score">Escolha o cliente para ver o score e a sugestão de limite/entrada.</p>';
+  const sug = score.suggestion || {};
+  return `<div id="sf-score">${scoreDetails(score)}
+    <div class="row"><span><label>Limite sugerido (R$, editável)</label><input id="sf-suggested-limit" inputmode="decimal" value="${sug.suggestedLimitCents == null ? '' : (sug.suggestedLimitCents / 100).toFixed(2).replace('.', ',')}" placeholder="opcional"></span>
+    <span><label>Entrada sugerida (%, editável)</label><input id="sf-suggested-down-percent" type="number" min="0" max="100" value="${esc(sug.suggestedDownPaymentPercent)}"></span></div>
+    <p class="small muted">É só sugestão pelo histórico: você pode editar, ignorar e vender mesmo assim. Nada é bloqueado automaticamente.</p></div>`;
+}
+
 function saleCard(sale) {
   const c = clientOf(sale);
   const pct = sale.totalCents ? Math.min(100, Math.round(((sale.downPaymentCents + sale.paidCents) / sale.totalCents) * 100)) : 0;
-  return `<article class="item"><h3>${esc(c.name)} ${sale.example ? '<span class="badge">exemplo</span>' : ''}</h3>
+  return `<article class="item"><h3>${esc(c.name)} ${scoreBadge(c.clientScore)} ${sale.example ? '<span class="badge">exemplo</span>' : ''}</h3>
     <div>${esc(sale.item)} · <span class="badge ${esc(sale.status.replace(' ', ''))}">${esc(sale.status)}</span></div>
     <div class="progress"><div style="width:${pct}%"></div></div>
     <div class="row"><span>Total<br><span class="money">${brl(sale.totalCents)}</span></span>
@@ -398,12 +426,29 @@ function viewInicio() {
 
 function viewClientes() {
   const q = clientSearch.toLowerCase();
-  const list = state.clients.filter((c) => !q || [c.name, c.whatsapp, c.neighborhood].join(' ').toLowerCase().includes(q));
+  let list = state.clients.filter((c) => (!q || [c.name, c.whatsapp, c.neighborhood].join(' ').toLowerCase().includes(q))
+    && (clientScoreFilter === 'todos' || (c.clientScore && c.clientScore.band === clientScoreFilter)));
+  list = list.slice().sort((a, b) => {
+    const sa = a.clientScore && a.clientScore.score, sb = b.clientScore && b.clientScore.score;
+    if (clientScoreSort === 'maior') return (sb == null ? -1 : sb) - (sa == null ? -1 : sa) || a.name.localeCompare(b.name, 'pt-BR');
+    if (clientScoreSort === 'menor') return (sa == null ? 101 : sa) - (sb == null ? 101 : sb) || a.name.localeCompare(b.name, 'pt-BR');
+    return a.name.localeCompare(b.name, 'pt-BR');
+  });
   return `<section class="card"><h2>Clientes</h2>
+    <p class="small muted">Score de bom pagador calculado só do histórico nesta conta. Cliente novo aparece como “Novo, sem histórico”, sem nota inventada.</p>
     <input class="search" id="client-search" type="search" placeholder="Buscar por nome, telefone ou bairro" value="${esc(clientSearch)}">
-    ${list.map((c) => `<article class="item"><h3>${esc(c.name)} ${c.example ? '<span class="badge">exemplo</span>' : ''}</h3>
+    <div class="row"><span><label>Filtrar por score</label><select id="client-score-filter">
+      ${['todos', 'Excelente', 'Bom', 'Atenção', 'Risco', 'Novo'].map((f) => `<option value="${f}" ${clientScoreFilter === f ? 'selected' : ''}>${f === 'todos' ? 'Todas as faixas' : f}</option>`).join('')}
+    </select></span><span><label>Ordenar</label><select id="client-score-sort">
+      <option value="nome" ${clientScoreSort === 'nome' ? 'selected' : ''}>Nome</option>
+      <option value="maior" ${clientScoreSort === 'maior' ? 'selected' : ''}>Maior score</option>
+      <option value="menor" ${clientScoreSort === 'menor' ? 'selected' : ''}>Menor score</option>
+    </select></span></div>
+    ${list.map((c) => `<article class="item"><h3>${esc(c.name)} ${scoreBadge(c.clientScore)} ${c.example ? '<span class="badge">exemplo</span>' : ''}</h3>
+      <div class="small muted">${esc(c.clientScore ? c.clientScore.summary : '')}</div>
       <div class="small muted">${esc(c.whatsapp || 'sem WhatsApp')} · ${esc(c.neighborhood || 'sem bairro')}</div>
       <div>Saldo devedor: <span class="money">${brl(c.debtCents)}</span>${c.overdueCents ? ` · <span style="color:#b91c1c">atrasado ${brl(c.overdueCents)}</span>` : ''}</div>
+      <div class="row" style="margin-top:10px"><button class="btn secondary smallbtn" type="button" data-open-client="${c.id}">Ver ficha e score</button></div>
       ${canWrite() ? `<div class="row" style="margin-top:10px">
         <button class="btn smallbtn" type="button" data-new-sale="${c.id}">Nova venda</button>
         <button class="btn secondary smallbtn" type="button" data-edit-client="${c.id}">Editar</button>
@@ -424,12 +469,28 @@ function viewClientes() {
     </form></section>`;
 }
 
+
+function viewCliente(client) {
+  const sales = state.sales.filter((sale) => sale.clientId === client.id);
+  return `<section class="card"><h2>${esc(client.name)} ${scoreBadge(client.clientScore)}</h2>
+    <p class="small muted">${esc(client.whatsapp || 'sem WhatsApp')} · ${esc([client.address, client.number, client.neighborhood].filter(Boolean).join(', ') || 'sem endereço')}</p>
+    ${scoreDetails(client.clientScore)}
+    <p>Saldo devedor: <span class="money">${brl(client.debtCents)}</span>${client.overdueCents ? ` · <span style="color:#b91c1c">atrasado ${brl(client.overdueCents)}</span>` : ''}</p>
+    <div class="row"><button class="btn ghost" type="button" data-go="clientes">Voltar aos clientes</button>
+    ${canWrite() ? `<button class="btn" type="button" data-new-sale="${client.id}">Nova venda para este cliente</button>` : ''}</div>
+  </section>
+  <section class="card"><h2>Carnês deste cliente</h2>
+    ${sales.map(saleCard).join('') || '<p class="muted">Nenhum carnê ainda.</p>'}
+  </section>`;
+}
+
 function viewNovaVenda(preselectedClientId) {
   return `<section class="card"><h2>Nova venda / carnê</h2><form id="sale-form">
     <label>Cliente *</label><select id="sf-client" required>
       <option value="">Escolha o cliente</option>
-      ${state.clients.map((c) => `<option value="${c.id}" ${c.id === preselectedClientId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+      ${state.clients.map((c) => `<option value="${c.id}" ${c.id === preselectedClientId ? 'selected' : ''}>${esc(c.name)} — ${esc(c.clientScore ? c.clientScore.label : 'Novo, sem histórico')}</option>`).join('')}
     </select>
+    <div id="sf-score-wrap">${scoreSuggestionFields(state.clients.find((c) => c.id === preselectedClientId))}</div>
     <label>Objeto vendido *</label><input id="sf-item" required maxlength="160" placeholder="Ex.: 1 espelho, geladeira, sofá">
     <div class="row"><span><label>Valor total (R$) *</label><input id="sf-total" required inputmode="decimal" placeholder="550,00"></span>
     <span><label>Entrada (R$)</label><input id="sf-down" inputmode="decimal" placeholder="0,00"></span></div>
@@ -451,7 +512,7 @@ function viewCarne(sale) {
   const c = clientOf(sale);
   const pct = sale.totalCents ? Math.min(100, Math.round(((sale.downPaymentCents + sale.paidCents) / sale.totalCents) * 100)) : 0;
   const msg = chargeMessage(sale);
-  return `<section class="card"><h2>${esc(c.name)}</h2>
+  return `<section class="card"><h2>${esc(c.name)} ${scoreBadge(c.clientScore)}</h2>${scoreDetails(c.clientScore)}
     <p>${esc(sale.item)} · ${esc(sale.frequency)} · <span class="badge ${esc(sale.status.replace(' ', ''))}">${esc(sale.status)}</span> ${sale.example ? '<span class="badge">exemplo</span>' : ''}</p>
     <p class="small muted">${esc(c.whatsapp || '')} ${c.address ? '· ' + esc(c.address) + ', ' + esc(c.number) : ''} ${c.neighborhood ? '· ' + esc(c.neighborhood) : ''}</p>
     <div class="progress"><div style="width:${pct}%"></div></div>
@@ -505,7 +566,8 @@ function viewCobrancas() {
       ${tabs.map(([k, label]) => `<button type="button" data-charge="${k}" class="${chargeTab === k ? 'active' : ''}">${label} (${(queues[k] || []).length})</button>`).join('')}
     </div>
     ${list.map((item) => `<article class="item">
-      <h3>${esc(item.clientName)} ${item.remindedToday ? '<span class="badge parcial">já lembrado hoje</span>' : ''}</h3>
+      <h3>${esc(item.clientName)} ${scoreBadge(item.clientScore)} ${item.remindedToday ? '<span class="badge parcial">já lembrado hoje</span>' : ''}</h3>
+      <div class="small muted">${esc(item.clientScore ? item.clientScore.summary : '')}</div>
       ${item.type === 'retorno'
         ? `<div class="small muted">Sem saldo devedor · último movimento ${fmtDate(item.lastActivityDate)} (${item.idleDays} dias)${item.item ? ' · último objeto: ' + esc(item.item) : ''}</div>`
         : `<div>${esc(item.item || '')}</div>
@@ -527,8 +589,9 @@ function routeStopCard(stop, groupKey, index, total) {
   const visitLabel = stop.visit ? ({ visitado: '✅ visitado', nao_estava: '🚪 não estava', prometeu: '🤝 prometeu pagar' }[stop.visit.status] || stop.visit.status) : '';
   const fuType = stop.status === 'atrasado' ? 'atraso' : stop.status === 'amanha' ? '1dia' : 'hoje';
   return `<article class="item" style="${stop.done ? 'opacity:.82;border-color:#86c79a' : ''}">
-    <h3>${index + 1}. ${esc(stop.clientName)} ${stop.visit ? `<span class="badge parcial">${esc(visitLabel)}${stop.visit.promiseDate ? ' ' + fmtDate(stop.visit.promiseDate) : ''}</span>` : ''}</h3>
+    <h3>${index + 1}. ${esc(stop.clientName)} ${scoreBadge(stop.clientScore)} ${stop.visit ? `<span class="badge parcial">${esc(visitLabel)}${stop.visit.promiseDate ? ' ' + fmtDate(stop.visit.promiseDate) : ''}</span>` : ''}</h3>
     <div>${esc(stop.item)} · parcela ${stop.installmentN}/${stop.installmentsCount}</div>
+    <div class="small muted">${esc(stop.clientScore ? stop.clientScore.summary : '')}</div>
     <div class="small muted">${addr ? esc(addr) + ' · ' : ''}${esc(stop.neighborhood || 'sem bairro')}${stop.reference ? ' · ' + esc(stop.reference) : ''}</div>
     <div><span class="money">${brl(stop.amountCents)}</span> · ${statusLabel} · vence ${fmtDate(stop.dueDate)} · resta ${brl(stop.remainingCents)}</div>
     ${stop.visit && stop.visit.note ? `<div class="small muted">Obs.: ${esc(stop.visit.note)}</div>` : ''}
@@ -603,12 +666,23 @@ function currentRouteOrder() {
 
 function viewRelatorios() {
   const month = state.today.slice(0, 7);
+  const scored = state.clients.filter((c) => c.clientScore && c.clientScore.score != null);
+  const best = scored.slice().sort((a, b) => b.clientScore.score - a.clientScore.score).slice(0, 10);
+  const risk = scored.filter((c) => ['Risco', 'Atenção'].includes(c.clientScore.band)).sort((a, b) => a.clientScore.score - b.clientScore.score).slice(0, 10);
+  const rankingCard = `<section class="card"><h2>⭐ Score de bom pagador</h2>
+    <p class="small muted">Ranking só do histórico nesta conta, sem dado externo. Não bloqueia venda: ajuda você a decidir limite e entrada.</p>
+    <h3>Melhores pagadores</h3>
+    ${best.map((c, i) => `<article class="item"><strong>${i + 1}. ${esc(c.name)}</strong> ${scoreBadge(c.clientScore)}<div class="small muted">${esc(c.clientScore.summary)}</div></article>`).join('') || '<p class="muted">Ainda sem cliente com histórico avaliado.</p>'}
+    <h3>Clientes em risco/atenção</h3>
+    ${risk.map((c, i) => `<article class="item"><strong>${i + 1}. ${esc(c.name)}</strong> ${scoreBadge(c.clientScore)}<div class="small muted">${esc(c.clientScore.summary)}</div></article>`).join('') || '<p class="muted">Nenhum cliente em risco/atenção. 🎉</p>'}
+  </section>`;
   return `<section class="card"><h2>Relatórios</h2><form id="report-form">
     <div class="row"><span><label>De</label><input id="rf-from" type="date" value="${month}-01"></span>
     <span><label>Até</label><input id="rf-to" type="date" value="${state.today}"></span></div>
     <p><button class="btn" type="submit">Ver período</button></p></form>
     <div id="report-out"><p class="muted">Escolha o período para ver recebido, a receber e atrasados por cliente.</p></div>
   </section>
+  ${rankingCard}
   <section class="card"><h2>Exportar e backup</h2>
     <p><a class="btn" href="/api/export/completo.xlsx">Baixar Excel completo (.xlsx)</a></p>
     <p class="row"><a class="btn secondary" href="/api/export/completo.pdf">PDF completo</a>
@@ -618,7 +692,7 @@ function viewRelatorios() {
     <p class="row"><a class="btn ghost" href="/api/export/parcelas.csv">Parcelas CSV</a>
     <a class="btn ghost" href="/api/export/pagamentos.csv">Pagamentos CSV</a>
     <a class="btn ghost" href="/api/export/resumo.csv">Resumo CSV</a></p>
-    <p class="small muted">O Excel/PDF traz resumo, clientes, carnês, parcelas e pagamentos. O backup JSON é a cópia completa da conta para restauração futura: guarde em lugar seguro, pois contém dados dos seus clientes. Exportar continua liberado mesmo com teste/plano vencido.</p></section>`;
+    <p class="small muted">O Excel/PDF traz resumo, clientes com score/faixa/fatores, carnês, parcelas, pagamentos e rankings de melhores pagadores e risco. O backup JSON é a cópia completa da conta para restauração futura: guarde em lugar seguro, pois contém dados dos seus clientes. Exportar continua liberado mesmo com teste/plano vencido.</p></section>`;
 }
 
 function viewAjustes() {
@@ -699,6 +773,7 @@ function render() {
   if (!state) return renderAuth();
   let body = '';
   if (selectedSaleId && saleOf(selectedSaleId)) body = viewCarne(saleOf(selectedSaleId));
+  else if (selectedClientId && state.clients.some((c) => c.id === selectedClientId)) body = viewCliente(state.clients.find((c) => c.id === selectedClientId));
   else if (view === 'inicio') body = viewInicio();
   else if (view === 'clientes') body = viewClientes();
   else if (view === 'nova-venda') body = canWrite() ? viewNovaVenda(window._preselectedClient) : viewPlanos();
@@ -714,8 +789,8 @@ function render() {
 async function refresh(msg) { await loadState(); render(); if (msg) toast(msg); }
 
 function bind() {
-  app.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => { view = b.dataset.view; selectedSaleId = null; render(); });
-  app.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => { view = b.dataset.go; selectedSaleId = null; render(); });
+  app.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => { view = b.dataset.view; selectedSaleId = null; selectedClientId = null; render(); });
+  app.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => { view = b.dataset.go; selectedSaleId = null; selectedClientId = null; render(); });
   
   const routeTomorrow = document.getElementById('route-tomorrow');
   if (routeTomorrow) routeTomorrow.onchange = async () => {
@@ -792,7 +867,8 @@ function bind() {
       render(); toast(e.message);
     }
   });
-  app.querySelectorAll('[data-open-sale]').forEach((b) => b.onclick = () => { selectedSaleId = b.dataset.openSale; render(); });
+  app.querySelectorAll('[data-open-sale]').forEach((b) => b.onclick = () => { selectedSaleId = b.dataset.openSale; selectedClientId = null; render(); });
+  app.querySelectorAll('[data-open-client]').forEach((b) => b.onclick = () => { selectedClientId = b.dataset.openClient; selectedSaleId = null; view = 'clientes'; render(); });
   app.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => { saleFilter = b.dataset.filter; render(); });
   app.querySelectorAll('[data-charge]').forEach((b) => b.onclick = () => { chargeTab = b.dataset.charge; render(); });
   app.querySelectorAll('[data-copy-charge]').forEach((b) => b.onclick = () => copyText(chargeMessage(saleOf(b.dataset.copyCharge)), 'Mensagem de cobrança copiada!'));
@@ -876,6 +952,10 @@ function bind() {
 
   const search = document.getElementById('client-search');
   if (search) search.oninput = () => { clientSearch = search.value; const pos = search.selectionStart; render(); const s2 = document.getElementById('client-search'); s2.focus(); s2.setSelectionRange(pos, pos); };
+  const scoreFilter = document.getElementById('client-score-filter');
+  if (scoreFilter) scoreFilter.onchange = () => { clientScoreFilter = scoreFilter.value; render(); };
+  const scoreSort = document.getElementById('client-score-sort');
+  if (scoreSort) scoreSort.onchange = () => { clientScoreSort = scoreSort.value; render(); };
   const clientForm = document.getElementById('client-form');
   if (clientForm) clientForm.onsubmit = async (e) => {
     e.preventDefault();
@@ -898,7 +978,7 @@ function bind() {
     if (!confirm('Apagar este cliente?')) return;
     try { await api('/api/clients/' + b.dataset.delClient, { method: 'DELETE' }); await refresh('Cliente apagado.'); } catch (e) { toast(e.message); }
   });
-  app.querySelectorAll('[data-new-sale]').forEach((b) => b.onclick = () => { window._preselectedClient = b.dataset.newSale; view = 'nova-venda'; selectedSaleId = null; render(); });
+  app.querySelectorAll('[data-new-sale]').forEach((b) => b.onclick = () => { window._preselectedClient = b.dataset.newSale; view = 'nova-venda'; selectedSaleId = null; selectedClientId = null; render(); });
 
   const saleForm = document.getElementById('sale-form');
   if (saleForm) {
@@ -909,9 +989,21 @@ function bind() {
       else el.textContent = '';
     };
     ['sf-total', 'sf-down', 'sf-count'].forEach((i) => document.getElementById(i).oninput = preview); preview();
+    const clientSelect = document.getElementById('sf-client');
+    if (clientSelect) clientSelect.onchange = () => {
+      const client = state.clients.find((c) => c.id === clientSelect.value);
+      document.getElementById('sf-score-wrap').innerHTML = scoreSuggestionFields(client);
+      const sug = client && client.clientScore && client.clientScore.suggestion;
+      const downEl = document.getElementById('sf-down');
+      if (sug && sug.suggestedDownPaymentPercent > 0 && !downEl.value) {
+        const total = parseMoney(v('sf-total'));
+        if (total > 0) downEl.value = (total * sug.suggestedDownPaymentPercent / 100).toFixed(2).replace('.', ',');
+      }
+      preview();
+    };
     saleForm.onsubmit = async (e) => {
       e.preventDefault();
-      const body = { clientId: v('sf-client'), item: v('sf-item'), total: v('sf-total'), downPayment: v('sf-down'), installmentsCount: Number(v('sf-count')), installment: v('sf-installment'), frequency: v('sf-frequency'), firstDueDate: v('sf-first'), note: v('sf-note') };
+      const body = { clientId: v('sf-client'), item: v('sf-item'), total: v('sf-total'), downPayment: v('sf-down'), installmentsCount: Number(v('sf-count')), installment: v('sf-installment'), frequency: v('sf-frequency'), firstDueDate: v('sf-first'), note: v('sf-note'), suggestedLimit: document.getElementById('sf-suggested-limit')?.value || '', suggestedDownPaymentPercent: document.getElementById('sf-suggested-down-percent')?.value ?? '' };
       try {
         const data = await api('/api/sales', { method: 'POST', body: JSON.stringify(body) });
         await loadState(); selectedSaleId = data.sale.id; render(); toast('Carnê criado!');
@@ -989,7 +1081,7 @@ function bind() {
           <section class="card"><div class="label">Atrasado (total)</div><div class="big" style="color:${r.overdueCents ? '#b91c1c' : 'inherit'}">${brl(r.overdueCents)}</div></section>
         </div>
         <h3 style="margin-top:16px">Saldo por cliente</h3>
-        ${r.byClient.map((c) => `<article class="item"><strong>${esc(c.name)}</strong> · ${esc(c.neighborhood || '')}<br>
+        ${r.byClient.map((c) => `<article class="item"><strong>${esc(c.name)}</strong> ${scoreBadge(c.clientScore)} · ${esc(c.neighborhood || '')}<br>
           Deve <span class="money">${brl(c.debtCents)}</span>${c.overdueCents ? ` · <span style="color:#b91c1c">atrasado ${brl(c.overdueCents)}</span>` : ''}</article>`).join('') || '<p class="muted">Ninguém devendo. 🎉</p>'}`;
     } catch (err) { toast(err.message); }
   };
