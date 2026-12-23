@@ -140,7 +140,7 @@ async function receiptBlob(receipt) {
     yy += 72;
   }
   ctx.fillStyle = '#5b6b5f'; ctx.font = '400 32px system-ui, Arial';
-  ctx.fillText('Gerado pelo Prestanista · prestanista.netlify.app', 70, 1285);
+  ctx.fillText('Gerado pelo Prestanista · arante-softwere-prestanista-2.netlify.app', 70, 1285);
   return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Não foi possível gerar o recibo.')), 'image/png'));
 }
 async function shareReceipt(paymentId) {

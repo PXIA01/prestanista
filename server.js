@@ -407,9 +407,9 @@ const infinitePayApiBase = () => String(process.env.INFINITEPAY_API_BASE || 'htt
 const publicBaseUrl = (req) => {
   const configured = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
-  if (process.env.NETLIFY === 'true' || process.env.NODE_ENV === 'production') return 'https://prestanista.netlify.app';
+  if (process.env.NETLIFY === 'true' || process.env.NODE_ENV === 'production') return 'https://arante-softwere-prestanista-2.netlify.app';
   const host = req && req.headers && req.headers.host;
-  return host ? `http://${host}` : 'https://prestanista.netlify.app';
+  return host ? `http://${host}` : 'https://arante-softwere-prestanista-2.netlify.app';
 };
 async function infinitePay(pathname, payload) {
   const res = await fetch(infinitePayApiBase() + pathname, {
